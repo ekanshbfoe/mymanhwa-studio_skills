@@ -1,4 +1,4 @@
-"""Crop detected panels, deduplicate overlap boxes, render 16:9 Queen Manga frames, and validate panels.json."""
+"""Crop detected panels, deduplicate overlap boxes, output clean raw panels (panels/p_NNNN.png), and validate panels.json."""
 
 from __future__ import annotations
 
@@ -18,19 +18,19 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from schemas import CANVAS_HEIGHT, CANVAS_WIDTH, MAX_UPSCALE, PanelsManifest  # noqa: E402
 
-# Phase 1 visual-style-guide.md backdrop & framing constants
+# Optional 16:9 Queen Manga static debug framing constants (Step 6 renders dynamically by default)
 BACKDROP_WIDTH = 480
-BACKDROP_BOX = (2304, 1296)  # 120% cover of 1920x1080
+BACKDROP_BOX = (2304, 1296)
 CSS_BLUR_PX = 40.0
 BACKDROP_BRIGHTNESS = 0.40
 BACKDROP_SATURATE = 1.20
-BASE_BG_COLOR = (11, 11, 16)  # #0b0b10
-SAFE_MARGIN = 0.06  # 6% viewport padding
+BASE_BG_COLOR = (11, 11, 16)
+SAFE_MARGIN = 0.06
+MIN_PANEL_DIM_PX = 48
 
 
 def _build_vignette_mask(width: int, height: int, corner_darkness: float = 0.18) -> Image.Image:
-    """Create a subtle radial vignette alpha mask for the 16:9 backdrop."""
-    # Generate at 1/8 scale and upscale smoothly for speed.
+    """Create a subtle radial vignette alpha mask for optional 16:9 preview framing."""
     sw, sh = max(1, width // 8), max(1, height // 8)
     mask = Image.new("L", (sw, sh), 0)
     cx, cy = (sw - 1) / 2.0, (sh - 1) / 2.0
@@ -48,11 +48,10 @@ _VIGNETTE_MASK = _build_vignette_mask(CANVAS_WIDTH, CANVAS_HEIGHT)
 
 
 def render_queen_manga_16x9(panel_img: Image.Image) -> Image.Image:
-    """Compose a single panel onto a 1920x1080 blurred/darkened backdrop (Phase 1 spec)."""
+    """Optional debug helper: compose a panel onto a 1920x1080 blurred/darkened backdrop."""
     src = panel_img.convert("RGB")
     pw, ph = src.size
 
-    # 1. Pre-blurred 480px-wide backdrop scaled to 120% cover box (2304x1296)
     small_h = max(1, round(ph * BACKDROP_WIDTH / pw))
     small = src.resize((BACKDROP_WIDTH, small_h), Image.Resampling.LANCZOS)
     cover_scale = max(BACKDROP_BOX[0] / small.width, BACKDROP_BOX[1] / small.height)
@@ -69,11 +68,9 @@ def render_queen_manga_16x9(panel_img: Image.Image) -> Image.Image:
     canvas = Image.new("RGB", (CANVAS_WIDTH, CANVAS_HEIGHT), BASE_BG_COLOR)
     canvas.paste(bg_resized.crop((left, top, left + CANVAS_WIDTH, top + CANVAS_HEIGHT)), (0, 0))
 
-    # Subtle radial corner vignette so the centered panel pops off the sidebars
     dark_layer = Image.new("RGB", (CANVAS_WIDTH, CANVAS_HEIGHT), (0, 0, 0))
     canvas = Image.composite(dark_layer, canvas, _VIGNETTE_MASK)
 
-    # 2. Foreground fitContain with 6% viewport padding and MAX_UPSCALE = 2.0 guard
     usable_w = CANVAS_WIDTH * (1.0 - 2.0 * SAFE_MARGIN)
     usable_h = CANVAS_HEIGHT * (1.0 - 2.0 * SAFE_MARGIN)
     fg_scale = min(usable_w / pw, usable_h / ph, MAX_UPSCALE)
@@ -84,15 +81,10 @@ def render_queen_manga_16x9(panel_img: Image.Image) -> Image.Image:
     fx = (CANVAS_WIDTH - fg_w) // 2
     fy = (CANVAS_HEIGHT - fg_h) // 2
 
-    # Soft drop shadow behind foreground panel
-    pad = 24
     shadow_layer = Image.new("RGBA", (CANVAS_WIDTH, CANVAS_HEIGHT), (0, 0, 0, 0))
     draw = ImageDraw.Draw(shadow_layer)
-    draw.rectangle(
-        [fx + 2, fy + 8, fx + fg_w + 2, fy + fg_h + 8],
-        fill=(0, 0, 0, 145),
-    )
-    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=pad / 2))
+    draw.rectangle([fx + 2, fy + 8, fx + fg_w + 2, fy + fg_h + 8], fill=(0, 0, 0, 145))
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=12))
 
     canvas_rgba = canvas.convert("RGBA")
     canvas_rgba.alpha_composite(shadow_layer)
@@ -105,8 +97,7 @@ def _extract_chunk_detections(det_data: dict[str, Any]) -> dict[str, list[dict[s
     by_chunk: dict[str, list[dict[str, Any]]] = {}
 
     if "chunks" in det_data and isinstance(det_data["chunks"], list):
-        items = det_data["chunks"]
-        for entry in items:
+        for entry in det_data["chunks"]:
             cid = entry["chunk_id"]
             raw_list = entry.get("boxes", entry.get("panels", []))
             by_chunk[cid] = _normalize_box_list(raw_list)
@@ -178,10 +169,8 @@ def _deduplicate_candidates(
 
 def _sort_reading_order(panels: list[dict[str, Any]], mode: str) -> list[dict[str, Any]]:
     if mode == "manhwa":
-        # Top-to-bottom, with minor horizontal tie-breaking for side-by-side panels.
         return sorted(panels, key=lambda c: (round(c["global_xyxy"][1] / 25), c["global_xyxy"][0]))
 
-    # Manga: page ascending, then row-by-row top-to-bottom, right-to-left within a row.
     by_page: dict[int, list[dict[str, Any]]] = {}
     for p in panels:
         by_page.setdefault(int(p["chunk_or_page"]), []).append(p)
@@ -231,8 +220,9 @@ def crop_and_prep(
     source_pdf: str = "",
     iou_threshold: float = 0.45,
     containment_threshold: float = 0.75,
+    frame_16x9: bool = False,
 ) -> dict[str, Any]:
-    """Map chunk detections, deduplicate overlaps, crop raw & 16:9 frames, and validate panels.json."""
+    """Map chunk detections, deduplicate overlaps, crop raw panels (panels/p_NNNN.png), and validate panels.json."""
     chunks_meta_path = work_dir / "chunks_meta.json"
     if not chunks_meta_path.is_file():
         raise FileNotFoundError(f"chunks_meta.json not found in {work_dir}; run stitch_and_chunk.py first")
@@ -269,6 +259,9 @@ def crop_and_prep(
             ly1 = max(0, min(ch - 1, round(y_min_c / 1000.0 * ch)))
             ly2 = max(ly1 + 1, min(ch, round(y_max_c / 1000.0 * ch)))
 
+            if (lx2 - lx1) < MIN_PANEL_DIM_PX or (ly2 - ly1) < MIN_PANEL_DIM_PX:
+                continue
+
             clipped = False
             if mode == "manhwa":
                 if c_idx > 1 and y_min_c <= 10:
@@ -301,12 +294,16 @@ def crop_and_prep(
     deduped = _deduplicate_candidates(candidates, iou_threshold, containment_threshold)
     ordered = _sort_reading_order(deduped, mode)
 
-    raw_dir = work_dir / "panels_raw"
-    framed_dir = work_dir / "panels_16x9"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    framed_dir.mkdir(parents=True, exist_ok=True)
-    for old in list(raw_dir.glob("p_*.png")) + list(framed_dir.glob("p_*.png")):
+    panels_dir = work_dir / "panels"
+    panels_dir.mkdir(parents=True, exist_ok=True)
+    for old in panels_dir.glob("p_*.png"):
         old.unlink()
+
+    if frame_16x9:
+        framed_dir = work_dir / "panels_16x9"
+        framed_dir.mkdir(parents=True, exist_ok=True)
+        for old in framed_dir.glob("p_*.png"):
+            old.unlink()
 
     chunk_images: dict[str, Image.Image] = {}
     manifest_panels: list[dict[str, Any]] = []
@@ -322,12 +319,12 @@ def crop_and_prep(
             panel_crop = c_img.crop((lx1, ly1, lx2, ly2))
 
             pid = f"p_{order_idx:04d}"
-            raw_rel = f"panels_raw/{pid}.png"
-            framed_rel = f"panels_16x9/{pid}.png"
+            raw_rel = f"panels/{pid}.png"
             panel_crop.save(work_dir / raw_rel, format="PNG")
 
-            framed_img = render_queen_manga_16x9(panel_crop)
-            framed_img.save(work_dir / framed_rel, format="PNG")
+            if frame_16x9:
+                framed_img = render_queen_manga_16x9(panel_crop)
+                framed_img.save(work_dir / "panels_16x9" / f"{pid}.png", format="PNG")
 
             gx1, gy1, gx2, gy2 = cand["global_xyxy"]
             if mode == "manhwa":
@@ -348,7 +345,7 @@ def crop_and_prep(
                     "order": order_idx,
                     "chunk_or_page": cand["chunk_or_page"],
                     "bbox": [ny1, nx1, ny2, nx2],
-                    "image_path": framed_rel,
+                    "image_path": raw_rel,
                     "source_size": [panel_crop.width, panel_crop.height],
                     "ocr_text": cand["ocr_text"],
                 }
@@ -399,7 +396,7 @@ def crop_and_prep(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="crop_and_prep_16x9.py",
-        description="Deduplicate chunk detections, crop panels, render 1920x1080 Queen Manga frames, and write panels.json.",
+        description="Deduplicate chunk detections, crop raw panels into panels/p_NNNN.png, and validate panels.json.",
     )
     parser.add_argument("--work-dir", required=True, type=Path, help="Chapter working directory containing chunks_meta.json.")
     parser.add_argument("--detections", required=True, type=Path, help="JSON file with per-chunk panel bounding boxes.")
@@ -413,6 +410,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.75,
         help="Overlap NMS containment threshold (default: 0.75).",
+    )
+    parser.add_argument(
+        "--frame-16x9",
+        action="store_true",
+        help="Also render static 1920x1080 debug frames into panels_16x9/ (disabled by default; Step 6 renders dynamically).",
     )
     return parser
 
@@ -430,12 +432,13 @@ def main(argv: list[str] | None = None) -> int:
             source_pdf=args.source_pdf,
             iou_threshold=args.iou_threshold,
             containment_threshold=args.containment_threshold,
+            frame_16x9=args.frame_16x9,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    print(f"OK: Cropped and framed {len(manifest['panels'])} panels into {args.work_dir / 'panels.json'}")
+    print(f"OK: Cropped {len(manifest['panels'])} raw panels into {args.work_dir / 'panels.json'}")
     return 0
 
 

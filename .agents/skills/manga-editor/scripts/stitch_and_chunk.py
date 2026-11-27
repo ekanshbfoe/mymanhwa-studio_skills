@@ -1,4 +1,4 @@
-"""Drop promo pages and stitch/slice chapter pages into detection chunks."""
+"""Drop promo pages, stitch/slice chapter pages into chunks, and generate 720px vision previews."""
 
 from __future__ import annotations
 
@@ -9,6 +9,9 @@ import sys
 from pathlib import Path
 
 from PIL import Image
+
+# Webtoon PDF strips at 200 DPI routinely exceed Pillow's default 89M-pixel warning limit.
+Image.MAX_IMAGE_PIXELS = None
 
 
 def parse_dropped_pages(raw: str | None) -> list[int]:
@@ -52,7 +55,6 @@ def _compute_chunk_windows(total_height: int, chunk_height: int, overlap: int) -
         if y_end == total_height:
             break
         y += step
-        # Avoid tiny trailing slivers by snapping the final window to end cleanly at total_height.
         if y + chunk_height >= total_height:
             final_start = max(0, total_height - chunk_height)
             if final_start > windows[-1][0]:
@@ -61,15 +63,33 @@ def _compute_chunk_windows(total_height: int, chunk_height: int, overlap: int) -
     return windows
 
 
+def _save_preview_jpeg(
+    img: Image.Image,
+    out_path: Path,
+    preview_width: int = 720,
+    quality: int = 82,
+) -> tuple[int, int]:
+    """Save a lightweight JPEG preview for vision subagents while keeping aspect ratio."""
+    if img.width > preview_width:
+        p_height = max(1, round(img.height * preview_width / img.width))
+        preview = img.resize((preview_width, p_height), Image.Resampling.LANCZOS)
+    else:
+        preview = img
+    preview.save(out_path, format="JPEG", quality=quality, optimize=True)
+    return preview.size
+
+
 def stitch_and_chunk(
     work_dir: Path,
     mode: str = "manhwa",
     dropped_pages: list[int] | None = None,
-    chunk_height: int = 2800,
-    overlap: int = 700,
+    chunk_height: int = 4800,
+    overlap: int = 1200,
     target_width: int | None = None,
+    preview_width: int = 720,
+    preview_quality: int = 82,
 ) -> dict:
-    """Filter promo pages and produce chunks/*.png + chunks_meta.json."""
+    """Filter promo pages and produce chunks/*.png, chunks_preview/*.jpg, and chunks_meta.json."""
     meta_path = work_dir / "pages_meta.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"pages_meta.json not found in {work_dir}; run extract_pdf.py first")
@@ -83,8 +103,12 @@ def stitch_and_chunk(
         raise ValueError("No pages left after dropping promo pages")
 
     chunks_dir = work_dir / "chunks"
+    previews_dir = work_dir / "chunks_preview"
     chunks_dir.mkdir(parents=True, exist_ok=True)
+    previews_dir.mkdir(parents=True, exist_ok=True)
     for old in chunks_dir.glob("chunk_*.png"):
+        old.unlink()
+    for old in previews_dir.glob("chunk_*.jpg"):
         old.unlink()
 
     chunks: list[dict] = []
@@ -96,7 +120,14 @@ def stitch_and_chunk(
             with Image.open(src) as img:
                 rgb = img.convert("RGB")
                 chunk_rel = f"chunks/chunk_{idx:04d}.png"
+                preview_rel = f"chunks_preview/chunk_{idx:04d}.jpg"
                 rgb.save(work_dir / chunk_rel, format="PNG")
+                pw, ph = _save_preview_jpeg(
+                    rgb,
+                    work_dir / preview_rel,
+                    preview_width=preview_width,
+                    quality=preview_quality,
+                )
                 w, h = rgb.size
             page_num = int(p["page_number"])
             page_spans.append(
@@ -113,9 +144,12 @@ def stitch_and_chunk(
                     "chunk_id": f"chunk_{idx:04d}",
                     "index": idx,
                     "image_path": chunk_rel,
+                    "preview_path": preview_rel,
                     "y_offset": 0,
                     "width": w,
                     "height": h,
+                    "preview_width": pw,
+                    "preview_height": ph,
                     "page_number": page_num,
                     "source_pages": [page_num],
                 }
@@ -124,7 +158,9 @@ def stitch_and_chunk(
         strip_height = None
     elif mode == "manhwa":
         widths = [int(p["width"]) for p in kept]
-        norm_width = target_width if target_width is not None else int(statistics.median(widths))
+        # Default to 1080px when raw pages exceed 1080px unless caller overrides --target-width
+        default_w = min(1080, int(statistics.median(widths))) if max(widths) > 1080 else int(statistics.median(widths))
+        norm_width = target_width if target_width is not None else default_w
         if norm_width < 64:
             raise ValueError(f"target_width must be >= 64, got {norm_width}")
 
@@ -159,7 +195,14 @@ def stitch_and_chunk(
         for idx, (y0, y1) in enumerate(windows, start=1):
             chunk_img = strip.crop((0, y0, norm_width, y1))
             chunk_rel = f"chunks/chunk_{idx:04d}.png"
+            preview_rel = f"chunks_preview/chunk_{idx:04d}.jpg"
             chunk_img.save(work_dir / chunk_rel, format="PNG")
+            pw, ph = _save_preview_jpeg(
+                chunk_img,
+                work_dir / preview_rel,
+                preview_width=preview_width,
+                quality=preview_quality,
+            )
             src_pages = [
                 span["page_number"]
                 for span in page_spans
@@ -170,9 +213,12 @@ def stitch_and_chunk(
                     "chunk_id": f"chunk_{idx:04d}",
                     "index": idx,
                     "image_path": chunk_rel,
+                    "preview_path": preview_rel,
                     "y_offset": y0,
                     "width": norm_width,
                     "height": y1 - y0,
+                    "preview_width": pw,
+                    "preview_height": ph,
                     "source_pages": src_pages,
                 }
             )
@@ -192,6 +238,7 @@ def stitch_and_chunk(
         "strip_height": strip_height,
         "chunk_height": chunk_height if mode == "manhwa" else None,
         "overlap": overlap if mode == "manhwa" else None,
+        "preview_max_width": preview_width,
         "page_spans": page_spans,
         "chunks": chunks,
     }
@@ -205,7 +252,7 @@ def stitch_and_chunk(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stitch_and_chunk.py",
-        description="Filter promo pages and stitch/slice pages into overlapping chunks for panel detection.",
+        description="Filter promo pages, stitch/slice chunks, and build 720px vision previews.",
     )
     parser.add_argument("--work-dir", required=True, type=Path, help="Chapter working directory with pages_meta.json.")
     parser.add_argument(
@@ -219,13 +266,25 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="Comma-separated page numbers, JSON array, or path to JSON with dropped_pages.",
     )
-    parser.add_argument("--chunk-height", type=int, default=2800, help="Chunk height in px for manhwa mode (default: 2800).")
-    parser.add_argument("--overlap", type=int, default=700, help="Vertical overlap in px between chunks (default: 700).")
+    parser.add_argument("--chunk-height", type=int, default=4800, help="Chunk height in px for manhwa mode (default: 4800).")
+    parser.add_argument("--overlap", type=int, default=1200, help="Vertical overlap in px between chunks (default: 1200).")
     parser.add_argument(
         "--target-width",
         type=int,
         default=None,
-        help="Optional normalized width for manhwa stitching (defaults to median kept page width).",
+        help="Optional normalized width for manhwa stitching (defaults to min(1080, median kept page width)).",
+    )
+    parser.add_argument(
+        "--preview-width",
+        type=int,
+        default=720,
+        help="Max width in px for lightweight chunks_preview/*.jpg detection JPEGs (default: 720).",
+    )
+    parser.add_argument(
+        "--preview-quality",
+        type=int,
+        default=82,
+        help="JPEG quality for chunks_preview/*.jpg (default: 82).",
     )
     return parser
 
@@ -242,6 +301,8 @@ def main(argv: list[str] | None = None) -> int:
             chunk_height=args.chunk_height,
             overlap=args.overlap,
             target_width=args.target_width,
+            preview_width=args.preview_width,
+            preview_quality=args.preview_quality,
         )
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

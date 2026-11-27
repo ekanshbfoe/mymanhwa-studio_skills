@@ -190,7 +190,7 @@ class PanelItem(BaseModel):
         ...,
         description="Normalized [y_min, x_min, y_max, x_max] in 0..1000",
     )
-    image_path: str = Field(..., min_length=1)
+    image_path: str = Field(..., min_length=1, description="Relative path to cropped raw panel PNG (panels/p_NNNN.png)")
     source_size: tuple[int, int] | None = None
     ocr_text: str = ""
 
