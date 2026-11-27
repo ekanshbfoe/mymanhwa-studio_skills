@@ -193,6 +193,8 @@ class PanelItem(BaseModel):
     image_path: str = Field(..., min_length=1, description="Relative path to cropped raw panel PNG (panels/p_NNNN.png)")
     source_size: tuple[int, int] | None = None
     ocr_text: str = ""
+    gutter_text_before: list[str] = Field(default_factory=list)
+    gutter_text_after: list[str] = Field(default_factory=list)
 
     @field_validator("bbox")
     @classmethod
@@ -211,6 +213,9 @@ class PanelItem(BaseModel):
         if v is not None and (v[0] <= 0 or v[1] <= 0):
             raise ValueError(f"source_size dimensions must be positive, got {v}")
         return v
+
+
+PanelEntry = PanelItem
 
 
 class PanelsManifest(BaseModel):
