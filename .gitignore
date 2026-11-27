@@ -32,6 +32,10 @@ output/
 *.avi
 *.webm
 
+# Archives & unpacked third-party bundle metadata in shared_assets
+*.zip
+shared_assets/**/library.json
+
 # Temporary & cache files
 tmp/
 temp/
