@@ -46,7 +46,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        raw = json.loads(file_path.read_text(encoding="utf-8"))
+        raw = json.loads(file_path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
         print(f"ERROR: Invalid JSON in {file_path}: {exc}", file=sys.stderr)
         return 1
