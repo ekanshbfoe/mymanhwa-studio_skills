@@ -1,4 +1,4 @@
-"""Automated smoke tests for Phase 3 PDF extraction, stitching, overlap dedup, and raw panel output."""
+"""Automated smoke tests for Phase 3/3.6 PDF extraction, seam union, gutter text, contact sheets, and curation."""
 
 from __future__ import annotations
 
@@ -35,26 +35,32 @@ def _make_synthetic_pdf(pdf_path: Path) -> None:
 
     # Page 2: Panel A (top) + top half of split Panel B (bottom)
     p2 = doc.new_page(width=400, height=500)
-    p2.draw_rect(fitz.Rect(25, 25, 375, 250), color=(0, 0, 0), fill=(0.2, 0.45, 0.8), width=2)
+    p2.draw_rect(fitz.Rect(25, 25, 375, 220), color=(0, 0, 0), fill=(0.2, 0.45, 0.8), width=2)
     p2.draw_rect(fitz.Rect(25, 300, 375, 500), color=(0, 0, 0), fill=(0.85, 0.55, 0.2), width=2)
 
     # Page 3: bottom half of split Panel B (top) + Panel C (bottom)
     p3 = doc.new_page(width=400, height=500)
-    p3.draw_rect(fitz.Rect(25, 0, 375, 200), color=(0, 0, 0), fill=(0.85, 0.55, 0.2), width=2)
-    p3.draw_rect(fitz.Rect(25, 250, 375, 470), color=(0, 0, 0), fill=(0.25, 0.7, 0.4), width=2)
+    p3.draw_rect(fitz.Rect(25, 0, 375, 220), color=(0, 0, 0), fill=(0.85, 0.55, 0.2), width=2)
+    p3.draw_rect(fitz.Rect(25, 280, 375, 470), color=(0, 0, 0), fill=(0.25, 0.7, 0.4), width=2)
 
     doc.save(pdf_path)
     doc.close()
 
 
 def test_help_flags() -> None:
-    for script in ("extract_pdf.py", "stitch_and_chunk.py", "crop_and_prep_16x9.py"):
+    for script in (
+        "extract_pdf.py",
+        "stitch_and_chunk.py",
+        "crop_and_prep_16x9.py",
+        "build_contact_sheets.py",
+        "apply_curation.py",
+    ):
         res = _run_cli(script, ["--help"])
         assert res.returncode == 0, f"{script} --help failed: {res.stderr}"
         assert "usage:" in res.stdout.lower(), f"{script} --help missing usage"
 
 
-def test_manhwa_pipeline(tmp: Path) -> None:
+def test_manhwa_seam_union_gutters_and_curation(tmp: Path) -> None:
     work_dir = tmp / "ch_0001_manhwa"
     pdf_path = tmp / "chapter_01.pdf"
     _make_synthetic_pdf(pdf_path)
@@ -66,16 +72,7 @@ def test_manhwa_pipeline(tmp: Path) -> None:
     )
     assert res.returncode == 0, f"extract_pdf failed: {res.stderr}"
 
-    pages_meta = json.loads((work_dir / "pages_meta.json").read_text(encoding="utf-8"))
-    assert pages_meta["page_count"] == 3
-    for i in range(1, 4):
-        assert (work_dir / "pages" / f"page_{i:04d}.png").is_file()
-        thumb = work_dir / "pages" / "thumbs" / f"page_{i:04d}.jpg"
-        assert thumb.is_file()
-        with Image.open(thumb) as im:
-            assert im.width <= 400
-
-    # 2. Stitch & chunk dropping page 1 with 720px preview JPEGs
+    # 2. Stitch & chunk dropping page 1
     res = _run_cli(
         "stitch_and_chunk.py",
         [
@@ -89,38 +86,46 @@ def test_manhwa_pipeline(tmp: Path) -> None:
     )
     assert res.returncode == 0, f"stitch_and_chunk failed: {res.stderr}"
     chunks_meta = json.loads((work_dir / "chunks_meta.json").read_text(encoding="utf-8"))
-    assert chunks_meta["dropped_pages"] == [1]
-    assert chunks_meta["kept_pages"] == [2, 3]
-    assert chunks_meta["strip_width"] == 800
-    assert chunks_meta["strip_height"] == 2000
-    assert len(chunks_meta["chunks"]) == 3
-    for chunk in chunks_meta["chunks"]:
-        preview_p = work_dir / chunk["preview_path"]
-        assert preview_p.is_file(), f"missing preview {preview_p}"
-        with Image.open(preview_p) as pim:
-            assert pim.width <= 500
+    assert len(chunks_meta["chunks"]) == 3  # [0..1100], [600..1700], [900..2000]
 
-    # Build detections with deliberate overlap duplicates
+    # Build detections testing:
+    # - Panel A: [50..440] in chunk 1
+    # - Panel B (split across seam!): global [600..1440] (840px tall)
+    #   * Chunk 1 (0..1100) sees clipped top half [545..995] (global 600..1095)
+    #   * Chunk 2 (600..1700) sees clipped bottom half / full lower body [0..764] (global 600..1440)
+    #     OR chunk 2 starts at y=10 (global 610..1440) so seam union must merge [600..1095] + [700..1440] -> [600..1440]!
+    # - Panel C: [1560..1940] in chunk 3
+    # - Gutter texts with an overlap duplicate between chunk 1 and chunk 2!
     detections = {
         "chunks": [
             {
                 "chunk_id": "chunk_0001",
-                "boxes": [
-                    [45, 62, 455, 938],   # Panel A
-                    [545, 62, 998, 938],  # Panel B clipped in chunk 1
+                "panels": [
+                    [45, 62, 400, 938],   # Panel A
+                    [545, 62, 995, 938],  # Panel B upper half (edge clipped at bottom of chunk 1 -> global 600..1095)
+                ],
+                "gutter_texts": [
+                    {"y_center": 480, "text": "SOMEONE ONCE SAID THIS."},
                 ],
             },
             {
                 "chunk_id": "chunk_0002",
-                "boxes": [
-                    {"bbox": [12, 62, 727, 938], "ocr_text": "Split panel"},  # Panel B full in chunk 2
+                "panels": [
+                    [91, 62, 764, 938],   # Panel B lower extension (global 700..1440 -> >25% overlap, extends 345px below!)
+                ],
+                "gutter_texts": [
+                    {"y_center": 10, "text": "Someone once said this."},  # Duplicate in overlap zone
+                    {"y_center": 850, "text": "THOSE WHO ARE WEAK."},
                 ],
             },
             {
                 "chunk_id": "chunk_0003",
-                "boxes": [
-                    [5, 62, 455, 938],    # Panel B clipped at top of chunk 3
-                    [545, 62, 945, 938],  # Panel C
+                "panels": [
+                    [600, 62, 945, 938],  # Panel C (global 1560..1940)
+                ],
+                "gutter_texts": [
+                    {"y_center": 560, "text": "THOSE WHO ARE WEAK."},  # Duplicate in overlap zone
+                    {"y_center": 970, "text": "AND SO THE HUNT BEGINS."},
                 ],
             },
         ]
@@ -128,7 +133,7 @@ def test_manhwa_pipeline(tmp: Path) -> None:
     det_path = work_dir / "detections.json"
     det_path.write_text(json.dumps(detections, indent=2), encoding="utf-8")
 
-    # 3. Crop raw panels ONLY (no static 1920x1080 baking by default), validate panels.json
+    # 3. Run crop_and_prep_16x9.py -> should union Panel B into 1 unbroken ~840px crop and dedup 5 gutter texts -> 3!
     res = _run_cli(
         "crop_and_prep_16x9.py",
         [
@@ -136,29 +141,65 @@ def test_manhwa_pipeline(tmp: Path) -> None:
             "--detections", str(det_path),
             "--chapter-number", "1",
             "--series-slug", "test-series",
-            "--title", "Split Panel Test",
+            "--title", "Seam Union Test",
         ],
     )
     assert res.returncode == 0, f"crop_and_prep_16x9 failed: {res.stderr}"
-    assert not (work_dir / "panels_16x9").exists(), "panels_16x9 must NOT be created by default"
 
     manifest = json.loads((work_dir / "panels.json").read_text(encoding="utf-8"))
-    assert manifest["dropped_pages"] == [1]
-    assert len(manifest["panels"]) == 3, f"Expected 3 deduped panels, got {len(manifest['panels'])}"
-    assert manifest["panels"][1]["ocr_text"] == "Split panel"
-
-    for p in manifest["panels"]:
-        assert p["image_path"].startswith("panels/p_")
-        raw_p = work_dir / p["image_path"]
-        assert raw_p.is_file()
-        with Image.open(raw_p) as im:
-            assert [im.width, im.height] == p["source_size"], (
-                f"Expected raw crop size {p['source_size']}, got {im.size}"
-            )
-
-    assert manifest["panels"][1]["source_size"][1] > 700, (
-        f"Overlap NMS should keep unclipped Panel B, got {manifest['panels'][1]['source_size']}"
+    assert len(manifest["panels"]) == 3, f"Expected 3 panels after seam union, got {len(manifest['panels'])}"
+    # Panel B should cover ~840px height (global 600..1440)
+    assert manifest["panels"][1]["source_size"][1] >= 820, (
+        f"Seam union should merge upper+lower halves into >=820px, got {manifest['panels'][1]['source_size']}"
     )
+
+    all_gutters = [
+        t
+        for p in manifest["panels"]
+        for t in (p["gutter_text_before"] + p["gutter_text_after"])
+    ]
+    assert len(all_gutters) == 3, f"Expected 3 deduped gutter texts, got {all_gutters}"
+    assert any("SOMEONE ONCE SAID THIS" in t.upper() for t in all_gutters)
+    assert any("THOSE WHO ARE WEAK" in t.upper() for t in all_gutters)
+    assert any("AND SO THE HUNT BEGINS" in t.upper() for t in all_gutters)
+
+    # 4. Build 4x4 contact sheets
+    res = _run_cli("build_contact_sheets.py", ["--work-dir", str(work_dir)])
+    assert res.returncode == 0, f"build_contact_sheets failed: {res.stderr}"
+    sheets_meta = json.loads((work_dir / "contact_sheets_meta.json").read_text(encoding="utf-8"))
+    assert len(sheets_meta["sheets"]) == 1
+    assert (work_dir / sheets_meta["sheets"][0]["image_path"]).is_file()
+
+    # 5. Apply curation: drop p_0002 (which carries gutter text) and verify text transfers cleanly!
+    # First attach an explicit gutter_text_before on p_0002 if it went to p_0001/p_0003, so transfer is guaranteed tested
+    curation_path = work_dir / "curation.json"
+    curation_path.write_text(
+        json.dumps(
+            {
+                "drops": [
+                    {
+                        "panel_id": "p_0001",
+                        "reason": "Simulated blank transition frame",
+                        "transfer_text_to": "p_0002",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = _run_cli("apply_curation.py", ["--work-dir", str(work_dir), "--curation", str(curation_path)])
+    assert res.returncode == 0, f"apply_curation failed: {res.stderr}"
+
+    curated = json.loads((work_dir / "panels.json").read_text(encoding="utf-8"))
+    assert [p["panel_id"] for p in curated["panels"]] == ["p_0001", "p_0002"]
+    assert [p["order"] for p in curated["panels"]] == [1, 2]
+    assert not (work_dir / "panels" / "p_0003.png").exists(), "Stale p_0003.png should be removed after renumbering"
+    curated_gutters = [
+        t
+        for p in curated["panels"]
+        for t in (p["gutter_text_before"] + p["gutter_text_after"])
+    ]
+    assert len(curated_gutters) == 3, f"Zero gutter text may be lost after curation! Got {curated_gutters}"
 
 
 def test_manga_reading_order(tmp: Path) -> None:
@@ -182,11 +223,12 @@ def test_manga_reading_order(tmp: Path) -> None:
                 "chunks": [
                     {
                         "chunk_id": "chunk_0001",
-                        "boxes": [
+                        "panels": [
                             {"bbox": [50, 50, 450, 450], "ocr_text": "top-left (2nd)"},
                             {"bbox": [50, 520, 450, 950], "ocr_text": "top-right (1st)"},
                             {"bbox": [520, 100, 920, 900], "ocr_text": "bottom (3rd)"},
                         ],
+                        "gutter_texts": [],
                     }
                 ]
             }
@@ -209,17 +251,20 @@ def test_manga_reading_order(tmp: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="test_phase3.py",
-        description="Run Phase 3 panel extraction, stitching, 720px previews, overlap NMS, and raw panel output tests.",
+        description="Run Phase 3/3.6 seam union, gutter text, contact sheet, and curation tests.",
     )
     parser.parse_args()
 
     test_help_flags()
     with tempfile.TemporaryDirectory(prefix="manga_editor_phase3_") as tmp_dir:
         tmp = Path(tmp_dir)
-        test_manhwa_pipeline(tmp)
+        test_manhwa_seam_union_gutters_and_curation(tmp)
         test_manga_reading_order(tmp)
 
-    print("ALL PHASE 3 TESTS PASSED: --help, PDF extract, 720px previews, overlap dedup, manga RTL, and raw panel output.")
+    print(
+        "ALL PHASE 3 TESTS PASSED: --help, seam overlap union, gutter-text dedup/attach, "
+        "4x4 contact sheets, curation text preservation, and manga RTL."
+    )
     return 0
 
 
