@@ -1,4 +1,4 @@
-"""Automated smoke tests for Phase 3 PDF extraction, stitching, overlap dedup, and 16:9 framing."""
+"""Automated smoke tests for Phase 3 PDF extraction, stitching, overlap dedup, and raw panel output."""
 
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ def test_manhwa_pipeline(tmp: Path) -> None:
     pdf_path = tmp / "chapter_01.pdf"
     _make_synthetic_pdf(pdf_path)
 
-    # 1. Extract PDF at 144 DPI (2x scale -> 800x1000 px per page, stitched 800x2000)
+    # 1. Extract PDF at 144 DPI -> 800x1000 px per page, stitched 800x2000
     res = _run_cli(
         "extract_pdf.py",
         ["--pdf", str(pdf_path), "--out-dir", str(work_dir), "--dpi", "144", "--thumb-width", "400"],
@@ -75,7 +75,7 @@ def test_manhwa_pipeline(tmp: Path) -> None:
         with Image.open(thumb) as im:
             assert im.width <= 400
 
-    # 2. Stitch & chunk dropping page 1, chunk_height=1100, overlap=500 -> chunk 1 [0..1100], chunk 2 [600..1700], chunk 3 [900..2000]
+    # 2. Stitch & chunk dropping page 1 with 720px preview JPEGs
     res = _run_cli(
         "stitch_and_chunk.py",
         [
@@ -84,6 +84,7 @@ def test_manhwa_pipeline(tmp: Path) -> None:
             "--dropped-pages", "1",
             "--chunk-height", "1100",
             "--overlap", "500",
+            "--preview-width", "500",
         ],
     )
     assert res.returncode == 0, f"stitch_and_chunk failed: {res.stderr}"
@@ -93,14 +94,13 @@ def test_manhwa_pipeline(tmp: Path) -> None:
     assert chunks_meta["strip_width"] == 800
     assert chunks_meta["strip_height"] == 2000
     assert len(chunks_meta["chunks"]) == 3
+    for chunk in chunks_meta["chunks"]:
+        preview_p = work_dir / chunk["preview_path"]
+        assert preview_p.is_file(), f"missing preview {preview_p}"
+        with Image.open(preview_p) as pim:
+            assert pim.width <= 500
 
-    # Build detections with deliberate overlap duplicates:
-    # Panel A: global y=[50..500] -> in chunk 1 (y_off=0, h=1100): y_min=45, y_max=455
-    # Panel B (split across page 2/3): global y=[600..1400]
-    #   - Clipped partial in chunk 1 (y_off=0, h=1100): y=[545..998] (clipped at bottom edge!)
-    #   - Complete unclipped in chunk 2 (y_off=600, h=1100): y=[0..727] -> or slightly shifted [5..727]
-    #   - Also partial duplicate in chunk 3 (y_off=900, h=1100): y=[0..455]
-    # Panel C: global y=[1500..1940] -> in chunk 3 (y_off=900, h=1100): y=[545..945]
+    # Build detections with deliberate overlap duplicates
     detections = {
         "chunks": [
             {
@@ -128,7 +128,7 @@ def test_manhwa_pipeline(tmp: Path) -> None:
     det_path = work_dir / "detections.json"
     det_path.write_text(json.dumps(detections, indent=2), encoding="utf-8")
 
-    # 3. Crop, deduplicate overlaps, render 1920x1080 frames, validate panels.json
+    # 3. Crop raw panels ONLY (no static 1920x1080 baking by default), validate panels.json
     res = _run_cli(
         "crop_and_prep_16x9.py",
         [
@@ -140,6 +140,7 @@ def test_manhwa_pipeline(tmp: Path) -> None:
         ],
     )
     assert res.returncode == 0, f"crop_and_prep_16x9 failed: {res.stderr}"
+    assert not (work_dir / "panels_16x9").exists(), "panels_16x9 must NOT be created by default"
 
     manifest = json.loads((work_dir / "panels.json").read_text(encoding="utf-8"))
     assert manifest["dropped_pages"] == [1]
@@ -147,15 +148,14 @@ def test_manhwa_pipeline(tmp: Path) -> None:
     assert manifest["panels"][1]["ocr_text"] == "Split panel"
 
     for p in manifest["panels"]:
-        pid = p["panel_id"]
-        raw_p = work_dir / "panels_raw" / f"{pid}.png"
-        framed_p = work_dir / p["image_path"]
+        assert p["image_path"].startswith("panels/p_")
+        raw_p = work_dir / p["image_path"]
         assert raw_p.is_file()
-        assert framed_p.is_file()
-        with Image.open(framed_p) as im:
-            assert im.size == (1920, 1080), f"Expected 1920x1080 frame, got {im.size}"
+        with Image.open(raw_p) as im:
+            assert [im.width, im.height] == p["source_size"], (
+                f"Expected raw crop size {p['source_size']}, got {im.size}"
+            )
 
-    # Ensure unclipped Panel B (height ~786px from chunk 2) beat clipped fragment (~498px)
     assert manifest["panels"][1]["source_size"][1] > 700, (
         f"Overlap NMS should keep unclipped Panel B, got {manifest['panels'][1]['source_size']}"
     )
@@ -175,7 +175,6 @@ def test_manga_reading_order(tmp: Path) -> None:
     res = _run_cli("stitch_and_chunk.py", ["--work-dir", str(work_dir), "--mode", "manga"])
     assert res.returncode == 0, res.stderr
 
-    # Provide boxes in left-to-right order; manga mode must reorder row 1 right-to-left first!
     det_path = work_dir / "detections.json"
     det_path.write_text(
         json.dumps(
@@ -210,7 +209,7 @@ def test_manga_reading_order(tmp: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="test_phase3.py",
-        description="Run Phase 3 panel extraction, stitching, overlap NMS, and 16:9 framing tests.",
+        description="Run Phase 3 panel extraction, stitching, 720px previews, overlap NMS, and raw panel output tests.",
     )
     parser.parse_args()
 
@@ -220,7 +219,7 @@ def main() -> int:
         test_manhwa_pipeline(tmp)
         test_manga_reading_order(tmp)
 
-    print("ALL PHASE 3 TESTS PASSED: --help, PDF extract, stitch/chunk, overlap dedup, manga RTL, and 1920x1080 framing.")
+    print("ALL PHASE 3 TESTS PASSED: --help, PDF extract, 720px previews, overlap dedup, manga RTL, and raw panel output.")
     return 0
 
 
