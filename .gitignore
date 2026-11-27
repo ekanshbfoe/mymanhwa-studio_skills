@@ -1,0 +1,52 @@
+# Raw chapters & documents
+*.pdf
+*.cbz
+*.cbr
+*.epub
+
+# Panels, frames & rendered images
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.bmp
+*.tiff
+panels/
+frames/
+renders/
+exports/
+output/
+
+# Audio (WAVs & other large audio assets)
+*.wav
+*.mp3
+*.flac
+*.aac
+*.ogg
+*.m4a
+
+# Video (MP4s & other large video assets)
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+
+# Temporary & cache files
+tmp/
+temp/
+cache/
+.cache/
+*.tmp
+*.bak
+*.log
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+.DS_Store
+Thumbs.db
