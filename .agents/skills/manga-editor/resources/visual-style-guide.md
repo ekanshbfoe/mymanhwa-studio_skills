@@ -25,7 +25,9 @@ This blueprint merges the visual polish of our priority YouTube references with 
 
 ---
 
-## 2. Canvas & Framing Rules (`1920x1080`, `30 fps`)
+## 2. Canvas & Framing Rules (`1920x1080`, `30 fps`) — Applied at Video Assembly (Step 6)
+
+> **Pipeline Boundary:** Step 2 (`crop_and_prep_16x9.py`) outputs **clean, tightly cropped raw panels ONLY** (`panels/p_NNNN.png`). Do **not** bake `1920×1080` blurred backdrops into static panel PNGs in Step 2—blurred backdrops, drop shadows, radial vignettes, and multi-panel compositions are rendered dynamically in **Step 6 (Video Assembly)** so camera pans/zooms, `floating_panels`, `split_screen`, and `horizontal_slices` operate directly on raw panel pixels.
 
 Ported from `Project_Jumbo` (`episode.ts`, `backdrop.py`, `framing.ts`):
 
@@ -98,3 +100,19 @@ Every panel is **never dead frozen**—even `hold` applies a `3%/s` gentle push-
     - `rain`: optional fast diagonal streaks (`#6 UI Sky` style) reserved strictly for rainy/grim fight scenes.
     - `none`: clean backdrop when artwork is already dense.
   - Always add a subtle **radial edge vignette** (`~15–20%` corner darkening) so the centered panel pops cleanly off the blurred sidebars.
+
+---
+
+## 6. Panel & Text Inclusion Rules (Audited from Recap Sage Hindi `-WvA5a9AtP8` + Queen Manga)
+
+Visual audit of `https://youtu.be/-WvA5a9AtP8` (`0:35`, `0:52`, `1:15`, `5:00`, `15:30`, `49:45`, `1:42:30`) established these strict panel-selection rules for Step 2 (`@panel-cutter`):
+
+1. **Skip Standalone Plain Gutter Text Boxes**:
+   - Never extract plain white/black narration or dialogue text boxes floating alone in blank gutters (e.g., *"SOMEONE ONCE SAID THIS."*, *"THOSE WHO ARE WEAK"*) as their own panels—our Hinglish narration already tells that story line.
+   - If a speech/narration box sits inside or tightly attached to an artwork panel, keep it **inside that artwork panel's single bounding box** (never split it off).
+2. **Keep Styled System/HUD Windows & Ornate Lore/Title Cards**:
+   - Game-style RPG System status screens, skill popups, and ornate/decorated narration or chapter title cards (`0:52` Vermouth lore card, status windows) **are** kept as their own panel.
+3. **Keep Artwork Speech Bubbles & SFX Intact**:
+   - Never blur, paint over, or erase speech bubbles or Korean/Japanese SFX sitting inside artwork panels. Tight framing or vertical camera panning in Step 6 may naturally crop margin bubbles, which is fine.
+4. **Keep Tall Vertical Splash Panels Unbroken**:
+   - Never slice one continuous vertical splash/scenery/action panel into multiple horizontal fragments. Keep it as **one tall raw panel** so Step 6 can traverse it smoothly with `pan` (`up` / `down`) over the blurred `16:9` backdrop.
