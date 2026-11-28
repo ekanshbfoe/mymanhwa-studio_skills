@@ -11,8 +11,8 @@ All assets in `shared_assets/sfx/jumbo-sfx-library/` are mastered to **`48 kHz`,
 | Bus | Target Level / Integrated Loudness | Mixing & Ducking Rule |
 |---|---|---|
 | **Final Master Output** | **`-14.0 LUFS`** integrated, **`-1.0 dBTP`** true peak ceiling | Use 2-pass `loudnorm` or `alimiter` on final mux so YouTube does not attenuate unevenly |
-| **Narration Voice (Lead)** | **`-15.0` to `-14.0 LUFS`** (dominant foreground) | Clear presence; high-pass at `80 Hz`; keep centered (mono/dual-mono) |
-| **BGM (Background Music)** | **`-30` to `-34 LUFS`** under active speech (**`-16` to `-20 dB`** below voice); **`-22 LUFS`** during silent gaps `>= 0.8 s` | Apply `sidechaincompress` keyed by Narration Voice (`ratio=4`, `threshold=-28 dB`, `attack=40 ms`, `release=350 ms`) so music breathes smoothly between beats without pumping |
+| **Narration Voice (Lead)** | **`-15.0` to `-14.0 LUFS`** (dominant foreground) | Female narrator lead; high-pass at `80 Hz`; keep centered (mono/dual-mono) |
+| **BGM (Background Music)** | **`-30` to `-34 LUFS`** under active speech (**`-16` to `-20 dB`** below voice); **`-22 LUFS`** during silent gaps `>= 0.8 s` | Carve a gentle **vocal EQ pocket (`-2.5` to `-3.5 dB` bell around `1–3 kHz`, `Q ≈ 1.0`)** out of BGM + apply `sidechaincompress` keyed by voice (`ratio=4`, `threshold=-28 dB`, `attack=40 ms`, `release=350 ms`) so the female narrator stays crystal-clear |
 | **SFX (Tiers from `library.json`)** | Relative gain offsets applied over the `-18 LUFS` base (`tiers_db`):<br>• `soft`: **`-6 dB`** (effective `~ -24 LUFS`)<br>• `medium`: **`-3 dB`** (effective `~ -21 LUFS`)<br>• `loud`: **`0 dB`** (effective `~ -18 LUFS`) | Never let SFX mask consonants during key plot lines; trigger risers/whooshes using `lead_s` so the peak lands **on the visual cut** |
 
 ### Special SFX Mastering Rules (`library.json` QC Notes)
@@ -22,7 +22,9 @@ All assets in `shared_assets/sfx/jumbo-sfx-library/` are mastered to **`48 kHz`,
 
 ---
 
-## 2. Beat-to-Beat SFX Cue Mapping (Real Filenames)
+## 2. Beat-to-Beat SFX Cue Mapping (Editorial Restraint + Real Filenames)
+
+> **Core Editorial Rule — SFX Restraint:** Default every beat to **`sfx: []`**. Calm stretches, dialogue exchanges, and ordinary pans stay quiet so the narrator's voice and BGM carry the pacing. Save SFX **only for moments that truly earn them** (~**15–25% of beats**): major reveals/cliffhangers, heavy combat hits, `System` UI popups, sharp comedic punches, or major scene/music bridges. Sell **emotional realism**—never add literal foley on every footstep or pan, and never stack SFX across consecutive ordinary talking beats.
 
 Every cue tag maps directly to an exact file in `shared_assets/sfx/jumbo-sfx-library/` (see `audio-catalog.json` for full technical metadata):
 
