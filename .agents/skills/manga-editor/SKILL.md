@@ -114,7 +114,19 @@ Run this step **directly in the main conversation** so long-horizon story voice,
    python .agents/skills/manga-editor/scripts/prepare_kaggle_voice_job.py verify --out-dir "<chapter_work_dir>/voice_out" --storyboard "<chapter_work_dir>/storyboard.json"
    ```
 
-## Step 5 (Phase 5B & Phase 6 Placeholders): FFmpeg Video Render & Final QA (`@video-qa`)
+## Step 5: Audio Mixing & CPU 1080p Render (`prepare_kaggle_render_job.py` + Kaggle CPU Fan-Out)
 
-- *To be implemented in Phase 5B:* Assemble the `1920x1080 @ 30 fps` video in CPU FFmpeg from `panels.json`, `storyboard.json`, `timeline.json`, and `voice.wav` with dynamic blurred backdrops, camera motion, ambient layer, BGM sidechain ducking (`-2.5` to `-3.5 dB` vocal EQ pocket around `1–3 kHz`), and `-14 LUFS` master normalization.
+1. Package raw `panels/p_NNNN.png`, `panels.json`, `storyboard.json`, `timeline.json`, `voice.wav`, and `shared_assets/` into `job.tar` + parallel CPU scripts (`CHUNK_INDEX` `1..N`, `NUM_CHUNKS <= 5`, `0` GPU quota):
+   ```bash
+   python .agents/skills/manga-editor/scripts/prepare_kaggle_render_job.py package --panels-manifest "<chapter_work_dir>/panels.json" --storyboard "<chapter_work_dir>/storyboard.json" --timeline "<chapter_work_dir>/voice_out/timeline.json" --voice-wav "<chapter_work_dir>/voice_out/voice.wav" --out-dir "<chapter_work_dir>/render_pkg" --kaggle-user "<kaggle_user>" --num-chunks 5
+   ```
+2. Upload `<chapter_work_dir>/render_pkg/dataset/job.tar` to private Kaggle Dataset `<kaggle_user>/manga-editor-render-job`, then fan out **up to 5 concurrent Kaggle CPU kernels** (`enableGpu=false`, attaching `<kaggle_user>/manga-editor-render-job`) running `chunk_1_of_5.py` … `chunk_5_of_5.py` (each using all 4 CPU cores via `ProcessPoolExecutor`).
+3. Run `join_job.py` on Kaggle CPU (attaching the render dataset + the 5 completed chunk kernels via `kernelDataSources`) to run [phase5b_render_cpu.py](resources/kaggle_templates/phase5b_render_cpu.py) audio mastering (`-3.0 dB` vocal EQ pocket at `1–3 kHz`, `sidechaincompress` ducking, `lead_s` SFX triggers, 2-pass `-15 LUFS / -1 dBTP` `loudnorm`), lossless `-c:v copy` concat, and AAC mux into `final.mp4`.
+4. Download `final.mp4` into `<chapter_work_dir>/render_out/final.mp4` and verify resolution (`1920x1080 @ 30fps`), timeline duration sync, and integrated LUFS:
+   ```bash
+   python .agents/skills/manga-editor/scripts/prepare_kaggle_render_job.py verify --video "<chapter_work_dir>/render_out/final.mp4" --timeline "<chapter_work_dir>/voice_out/timeline.json"
+   ```
+
+## Step 6 (Phase 6 Placeholder): Final QA (`@video-qa`)
+
 - *To be implemented in Phase 6:* Spawn `@video-qa` to spot-check rendered keyframes, pacing, subtitle-free framing, and audio/BGM balance before final delivery.
