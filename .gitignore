@@ -34,6 +34,7 @@ output/
 
 # Archives & unpacked third-party bundle metadata in shared_assets
 *.zip
+*.gguf
 shared_assets/**/library.json
 
 # Temporary & cache files
