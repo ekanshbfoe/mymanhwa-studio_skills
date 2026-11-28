@@ -101,10 +101,20 @@ Run this step **directly in the main conversation** so long-horizon story voice,
 
 ---
 
-## Step 4 (Phase 5 Placeholder): Kaggle Dual T4 Voice Synthesis & FFmpeg Video Assembly
+## Step 4: Voiceover & Timing on Kaggle Dual T4 (`prepare_kaggle_voice_job.py` + Kaggle MCP)
 
-- *To be implemented in Phase 5:* Push/run Kaggle Dual T4 Drama 3 TTS notebook (generating per-beat WAVs with `atempo=1.10` pause tightening), build `timeline.json` (`TimelineDoc`, enforcing `lead_s` SFX pre-roll and `duration >= audio_duration + 0.12s`), validate via `validate_stage.py --stage timeline`, and assemble the `1920x1080 @ 30 fps` Queen Manga video in CPU FFmpeg with dynamic blurred backdrops, camera motion, ambient layer, BGM sidechain ducking, and `-14 LUFS` master normalization.
+1. Package the validated `storyboard.json` for Kaggle (`NvidiaTeslaT4`, embedding the storyboard + `audio-catalog.json` metadata into `phase5a_voiceover_job.py`):
+   ```bash
+   python .agents/skills/manga-editor/scripts/prepare_kaggle_voice_job.py package --storyboard "<chapter_work_dir>/storyboard.json" --out-dir "<chapter_work_dir>/kaggle_pkg" --kaggle-user "<kaggle_user>"
+   ```
+   *(Optional one-time CPU caching: push [cache_drama3_model_cpu.py](resources/kaggle_templates/cache_drama3_model_cpu.py) on CPU (`0` GPU quota) to cache `Drama-35B-A3B-v3-Q5_K.gguf` into a private Kaggle Dataset; otherwise [phase5a_voiceover.py](resources/kaggle_templates/phase5a_voiceover.py) downloads weights automatically into `/tmp`.)*
+2. Push & run via **Kaggle MCP** (`save_notebook` with `enableGpu=true`, `enableInternet=true`, `machineShape="NvidiaTeslaT4"`, `datasetDataSources=["<kaggle_user>/jumbo-speechcpp-cuda75", ...]` plus your cached GGUF dataset or saved `narrator_female.voice.gguf` dataset once created). Poll `get_notebook_session_status` until `COMPLETE`, then download `voice.wav`, `timeline.json`, `narrator_female.voice.gguf`, and `report.json` (plus `beats/*.wav`) into `<chapter_work_dir>/voice_out/`.
+3. Verify downloaded outputs and validate `TimelineDoc` (`lead_s` SFX pre-roll, `>= 1.5s` beat slots, WAV duration sync):
+   ```bash
+   python .agents/skills/manga-editor/scripts/prepare_kaggle_voice_job.py verify --out-dir "<chapter_work_dir>/voice_out" --storyboard "<chapter_work_dir>/storyboard.json"
+   ```
 
-## Step 5 (Phase 6 Placeholder): Final Video QA (`@video-qa`)
+## Step 5 (Phase 5B & Phase 6 Placeholders): FFmpeg Video Render & Final QA (`@video-qa`)
 
+- *To be implemented in Phase 5B:* Assemble the `1920x1080 @ 30 fps` video in CPU FFmpeg from `panels.json`, `storyboard.json`, `timeline.json`, and `voice.wav` with dynamic blurred backdrops, camera motion, ambient layer, BGM sidechain ducking (`-2.5` to `-3.5 dB` vocal EQ pocket around `1–3 kHz`), and `-14 LUFS` master normalization.
 - *To be implemented in Phase 6:* Spawn `@video-qa` to spot-check rendered keyframes, pacing, subtitle-free framing, and audio/BGM balance before final delivery.
