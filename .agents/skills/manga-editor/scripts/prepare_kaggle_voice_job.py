@@ -5,11 +5,131 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 import wave
 import zlib
 from pathlib import Path
+
+KAGGLE_API = "https://api.kaggle.com/v1"
+ACTIVE_SESSION_STATES = frozenset({"QUEUED", "RUNNING", "CANCEL_REQUESTED"})
+
+
+def normalize_session_status(raw: dict | None) -> str:
+    """Normalize Kaggle GetKernelSessionStatus payloads; {} means proto3 enum 0 (QUEUED)."""
+    if not raw or not raw.get("status"):
+        return "QUEUED"
+    return str(raw["status"])
+
+
+def _resolve_kaggle_token(cli_token: str | None = None) -> str:
+    if cli_token:
+        return cli_token.strip()
+    if os.environ.get("KAGGLE_API_TOKEN"):
+        return os.environ["KAGGLE_API_TOKEN"].strip()
+    tok_file = Path.home() / ".kaggle" / "access_token"
+    if tok_file.is_file():
+        return tok_file.read_text(encoding="utf-8").strip()
+    raise RuntimeError("Kaggle API token missing; pass --token or set KAGGLE_API_TOKEN")
+
+
+def _kaggle_post(service: str, method: str, body: dict, token: str) -> dict:
+    req = urllib.request.Request(
+        f"{KAGGLE_API}/{service}/{method}",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8") or "{}")
+
+
+def get_kernel_session_status(user: str, kernel_slug: str, token: str) -> tuple[str, dict]:
+    """Return (normalized_status, raw_payload); HTTP 404 yields ('NONE', {})."""
+    try:
+        raw = _kaggle_post(
+            "kernels.KernelsApiService",
+            "GetKernelSessionStatus",
+            {"userName": user, "kernelSlug": kernel_slug},
+            token,
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return "NONE", {}
+        raise
+    return normalize_session_status(raw), raw
+
+
+def cmd_guard(args: argparse.Namespace) -> int:
+    token = _resolve_kaggle_token(args.token)
+    slug_only = args.kernel_slug.split("/", 1)[-1]
+    user = args.kaggle_user or (args.kernel_slug.split("/", 1)[0] if "/" in args.kernel_slug else "")
+    if not user:
+        print("ERROR: --kaggle-user is required (or pass owner/slug)", file=sys.stderr)
+        return 1
+    status, _ = get_kernel_session_status(user, slug_only, token)
+    active = status in ACTIVE_SESSION_STATES
+    print(json.dumps({"slug": f"{user}/{slug_only}", "status": status, "active": active}, indent=2))
+    return 2 if active else 0
+
+
+def cmd_push(args: argparse.Namespace) -> int:
+    job_dir: Path = args.job_dir
+    meta_path = job_dir / "kernel-metadata.json"
+    script_path = job_dir / "phase5a_voiceover_job.py"
+    if not meta_path.is_file() or not script_path.is_file():
+        print(f"ERROR: missing kernel-metadata.json or phase5a_voiceover_job.py in {job_dir}", file=sys.stderr)
+        return 1
+
+    meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+    full_slug = meta["id"]
+    if "/" not in full_slug:
+        print("ERROR: kernel-metadata.json 'id' must be '<kaggle_user>/<kernel_slug>' for push", file=sys.stderr)
+        return 1
+    user, slug_only = full_slug.split("/", 1)
+    token = _resolve_kaggle_token(args.token)
+
+    status, _ = get_kernel_session_status(user, slug_only, token)
+    if status in ACTIVE_SESSION_STATES:
+        if not args.cancel_existing:
+            print(
+                f"REFUSED: {full_slug} already has an active batch session (status={status}; "
+                f"empty '{{}}' from Kaggle means QUEUED). Wait for completion or re-run with --cancel-existing.",
+                file=sys.stderr,
+            )
+            return 2
+        _kaggle_post("kernels.KernelsApiService", "DeleteKernel", {"userName": user, "kernelSlug": slug_only}, token)
+        time.sleep(2)
+
+    payload = {
+        "slug": full_slug,
+        "newTitle": meta.get("title", slug_only),
+        "text": script_path.read_text(encoding="utf-8"),
+        "language": "python",
+        "kernelType": "script",
+        "isPrivate": bool(meta.get("is_private", True)),
+        "enableGpu": bool(meta.get("enable_gpu", True)),
+        "enableTpu": bool(meta.get("enable_tpu", False)),
+        "dockerImagePinningType": None,
+        "enableInternet": bool(meta.get("enable_internet", True)),
+        "datasetDataSources": list(meta.get("dataset_sources", [])),
+        "kernelDataSources": [],
+        "competitionDataSources": [],
+        "modelDataSources": [],
+        "categoryIds": [],
+        "machineShape": meta.get("machine_shape", "NvidiaTeslaT4"),
+    }
+    res = _kaggle_post("kernels.KernelsApiService", "SaveKernel", payload, token)
+    if res.get("error"):
+        print(f"ERROR: Kaggle SaveKernel rejected push: {res['error']}", file=sys.stderr)
+        return 1
+    new_status, _ = get_kernel_session_status(user, slug_only, token)
+    print(json.dumps({"status": "pushed", "push_result": res, "session_status": new_status}, indent=2))
+    return 0
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent
@@ -185,6 +305,18 @@ def build_parser() -> argparse.ArgumentParser:
     ver.add_argument("--out-dir", required=True, type=Path, help="Directory containing downloaded Kaggle outputs.")
     ver.add_argument("--storyboard", type=Path, default=None, help="Optional storyboard.json to verify 1:1 beat IDs.")
     ver.set_defaults(func=cmd_verify)
+
+    grd = sub.add_parser("guard", help="Check if a Kaggle GPU session is already QUEUED ({} response) or RUNNING; exits 2 if active.")
+    grd.add_argument("--kaggle-user", default="", help="Kaggle username (or pass owner/slug via --kernel-slug).")
+    grd.add_argument("--kernel-slug", required=True, help="Kaggle notebook slug.")
+    grd.add_argument("--token", default=None, help="Optional Kaggle Bearer API token (defaults to KAGGLE_API_TOKEN env).")
+    grd.set_defaults(func=cmd_guard)
+
+    psh = sub.add_parser("push", help="Guarded SaveKernel GPU push: refuses duplicate push if QUEUED or RUNNING unless --cancel-existing.")
+    psh.add_argument("--job-dir", required=True, type=Path, help="Packaged directory from 'package'.")
+    psh.add_argument("--token", default=None, help="Optional Kaggle Bearer API token (defaults to KAGGLE_API_TOKEN env).")
+    psh.add_argument("--cancel-existing", action="store_true", help="Explicitly delete/cancel active kernel before pushing.")
+    psh.set_defaults(func=cmd_push)
 
     return parser
 
