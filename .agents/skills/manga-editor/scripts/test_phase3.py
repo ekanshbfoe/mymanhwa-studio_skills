@@ -163,12 +163,24 @@ def test_manhwa_seam_union_gutters_and_curation(tmp: Path) -> None:
     assert any("THOSE WHO ARE WEAK" in t.upper() for t in all_gutters)
     assert any("AND SO THE HUNT BEGINS" in t.upper() for t in all_gutters)
 
-    # 4. Build 4x4 contact sheets
+    # 4. Build 4x4 contact sheets (curate preset) AND 3x2 compressed story reading sheets (story preset)
     res = _run_cli("build_contact_sheets.py", ["--work-dir", str(work_dir)])
-    assert res.returncode == 0, f"build_contact_sheets failed: {res.stderr}"
+    assert res.returncode == 0, f"build_contact_sheets curate failed: {res.stderr}"
     sheets_meta = json.loads((work_dir / "contact_sheets_meta.json").read_text(encoding="utf-8"))
+    assert sheets_meta["preset"] == "curate"
+    assert sheets_meta["grid"] == "4x4"
     assert len(sheets_meta["sheets"]) == 1
     assert (work_dir / sheets_meta["sheets"][0]["image_path"]).is_file()
+
+    res = _run_cli("build_contact_sheets.py", ["--work-dir", str(work_dir), "--preset", "story"])
+    assert res.returncode == 0, f"build_contact_sheets story failed: {res.stderr}"
+    story_meta = json.loads((work_dir / "story_sheets_meta.json").read_text(encoding="utf-8"))
+    assert story_meta["preset"] == "story"
+    assert story_meta["grid"] == "3x2"
+    assert 1550 <= story_meta["sheet_width"] <= 1650
+    assert story_meta["quality"] == 70
+    assert len(story_meta["sheets"]) == 1
+    assert (work_dir / story_meta["sheets"][0]["image_path"]).is_file()
 
     # 5. Apply curation: drop p_0002 (which carries gutter text) and verify text transfers cleanly!
     # First attach an explicit gutter_text_before on p_0002 if it went to p_0001/p_0003, so transfer is guaranteed tested
