@@ -41,8 +41,8 @@ CANVAS_W = 1920
 CANVAS_H = 1080
 FPS = 30
 BG_HEX = (11, 11, 16)  # #0b0b10 obsidian base
-SAFE_MARGIN = 0.06  # 6% single-panel viewport padding
-OVERSCAN = 0.03
+SAFE_MARGIN = 0.0  # Flush full-height upright framing (-WvA5a9AtP8 baseline)
+OVERSCAN = 0.02
 MAX_UPSCALE = 2.0
 HOLD_PUSH_PER_S = 0.03
 MULTI_GUTTER_X = int(round(CANVAS_W * 0.025))
@@ -50,7 +50,7 @@ MULTI_GUTTER_Y = int(round(CANVAS_H * 0.025))
 
 TARGET_LUFS = float(os.environ.get("MANGA_TARGET_LUFS", "-15.0"))
 TARGET_TP = float(os.environ.get("MANGA_TARGET_TP", "-1.0"))
-BGM_GAIN_DB = float(os.environ.get("MANGA_BGM_GAIN_DB", "-6.0"))  # ~ -22 LUFS on gaps
+BGM_GAIN_DB = float(os.environ.get("MANGA_BGM_GAIN_DB", "-10.5"))  # -4.5 dB quieter so female voice leads cleanly
 
 WATCHDOG_MINUTES = int(os.environ.get("MANGA_RENDER_WATCHDOG_MIN", "80"))
 MODE = os.environ.get("MANGA_RENDER_MODE", "all").strip().lower()  # all | chunk | join
@@ -421,7 +421,7 @@ def _ease_out_cubic(t: float) -> float:
 
 
 def _make_blurred_backdrop(panel_rgb: Image.Image) -> Image.Image:
-    """120% cover backdrop blurred proportionally at 480px width with 0.40 brightness & 1.20 saturation."""
+    """120% cover backdrop blurred proportionally at 480px width with 0.52 brightness & 1.12 saturation."""
     bw = 480
     bh = int(round(bw * CANVAS_H / CANVAS_W))
     cov_w = int(round(bw * 1.20))
@@ -433,15 +433,62 @@ def _make_blurred_backdrop(panel_rgb: Image.Image) -> Image.Image:
     x0 = max(0, (sw - bw) // 2)
     y0 = max(0, (sh - bh) // 2)
     small = small.crop((x0, y0, x0 + bw, y0 + bh))
-    small = small.filter(ImageFilter.GaussianBlur(radius=10.0))  # 40 px @ 1080p
-    small = ImageEnhance.Brightness(small).enhance(0.40)
-    small = ImageEnhance.Color(small).enhance(1.20)
+    small = small.filter(ImageFilter.GaussianBlur(radius=11.0))
+    small = ImageEnhance.Brightness(small).enhance(0.52)
+    small = ImageEnhance.Color(small).enhance(1.12)
     up = small.resize((CANVAS_W, CANVAS_H), Image.Resampling.BILINEAR)
     arr = (np.asarray(up, dtype=np.float32) * _VIGNETTE_MASK).clip(0, 255).astype(np.uint8)
-    # Blend subtly toward #0b0b10 obsidian floor
     base = np.array(BG_HEX, dtype=np.uint8)[None, None, :]
-    arr = ((arr.astype(np.uint16) * 235 + base.astype(np.uint16) * 20) // 255).astype(np.uint8)
+    arr = ((arr.astype(np.uint16) * 242 + base.astype(np.uint16) * 13) // 255).astype(np.uint8)
     return Image.fromarray(arr, mode="RGB")
+
+
+def _trim_white_gutter_overhang(img: Image.Image) -> Image.Image:
+    """Trim overhanging top/bottom white gutter strips & outer white margins at render time."""
+    arr = np.asarray(img)
+    h, w = arr.shape[:2]
+    if h < 80 or w < 80:
+        return img
+
+    white = np.min(arr, axis=2) >= 245
+    row_white = white.mean(axis=1)
+    row_luma = arr.mean(axis=(1, 2))
+    max_y_trim = int(h * 0.30)
+
+    top = 0
+    while top < max_y_trim and row_white[top] >= 0.65:
+        top += 1
+    if 0 < top < max_y_trim:
+        # Skip thin dark panel border line (<= 8 px) right below the white gutter
+        b = top
+        while b < min(h, top + 8) and row_luma[b] < 135:
+            b += 1
+        top = b
+
+    bottom = h - 1
+    min_y_bottom = h - max_y_trim
+    while bottom > min_y_bottom and row_white[bottom] >= 0.65:
+        bottom -= 1
+    if min_y_bottom < bottom < h - 1:
+        b = bottom
+        while b > max(0, bottom - 8) and row_luma[b] < 135:
+            b -= 1
+        bottom = b
+
+    col_white = white.mean(axis=0)
+    max_x_trim = int(w * 0.12)
+    left = 0
+    while left < max_x_trim and col_white[left] >= 0.94:
+        left += 1
+    right = w - 1
+    while right > w - max_x_trim and col_white[right] >= 0.94:
+        right -= 1
+
+    new_h = (bottom + 1) - top
+    new_w = (right + 1) - left
+    if new_h >= int(h * 0.45) and new_w >= int(w * 0.60) and (top > 0 or bottom < h - 1 or left > 0 or right < w - 1):
+        return img.crop((left, top, right + 1, bottom + 1))
+    return img
 
 
 def _panel_with_shadow(img: Image.Image, target_w: int, target_h: int, pad: int = 24, radius: int = 12) -> Image.Image:
@@ -572,201 +619,152 @@ def _render_single_beat_frame(
     ambient: str,
     global_t: float,
 ) -> Image.Image:
-    """Render one composited 1920x1080 RGB frame for a beat at local time `t_s`."""
-    canvas = backdrop.convert("RGBA")
+    """Render one clean upright (0-deg) 1920x1080 RGB frame matching -WvA5a9AtP8 style."""
     t_norm = min(1.0, max(0.0, t_s / max(0.05, dur_s)))
     pname = preset["name"]
     params = preset.get("params") or {}
 
-    if pname == "split_screen":
-        orient = params.get("orientation", "vertical")
-        stagger = float(params.get("stagger", 0.25))
-        n = len(sprites)
-        for i, sp in enumerate(sprites):
-            ent = _ease_out_cubic((t_s - i * stagger) / 0.30)
-            if orient == "vertical":
-                dx = (1.0 - ent) * (-220 if i % 2 == 0 else 220)
-                dy = 0.0
+    # Multi-panel beats sequence cleanly as upright full-height single panels (no tilted/slider collages)
+    if len(sprites) >= 2:
+        idx = min(len(sprites) - 1, int(t_norm * len(sprites)))
+        sp = sprites[idx]
+        sub_dur = dur_s / len(sprites)
+        sub_t = max(0.0, t_s - idx * sub_dur)
+        canvas = sp["backdrop"].convert("RGBA")
+        scale = min(sp["max_scale"], 1.0 + HOLD_PUSH_PER_S * sub_t)
+        _paste_transformed_sprite(canvas, sp["sprite"], sp["cx"], sp["cy"], scale=scale, angle_deg=0.0)
+        return _apply_continuous_ambient(canvas.convert("RGB"), ambient, global_t)
+
+    canvas = backdrop.convert("RGBA")
+    sp = sprites[0]
+    cx, cy = sp["cx"], sp["cy"]
+    max_sc = sp["max_scale"]
+    scale = 1.0
+    opacity = 1.0
+    focus = (0.5, 0.5)
+    dx, dy = 0.0, 0.0
+
+    if pname == "hold":
+        scale = min(max_sc, 1.0 + HOLD_PUSH_PER_S * t_s)
+    elif pname == "zoom":
+        f0 = min(max_sc, float(params.get("from", 1.0)))
+        f1 = min(max_sc, float(params.get("to", 1.10)))
+        focus = tuple(params.get("focus") or (0.5, 0.5))
+        scale = f0 + (f1 - f0) * _ease_in_out_cubic(t_norm)
+    elif pname in ("pan", "panoramic_fade"):
+        direction = params.get("direction", "right")
+        dist = min(0.25, float(params.get("distance", 0.08)))
+        eased = _ease_in_out_cubic(t_norm) - 0.5
+        if sp.get("tall_strip") and direction in ("up", "down"):
+            span_y = max(40.0, sp["sprite"].height - CANVAS_H)
+            shift = (0.5 - _ease_in_out_cubic(t_norm)) * span_y
+            dy = shift if direction == "down" else -shift
+        else:
+            scale = min(max_sc, 1.0 + dist * 0.55)
+            shift_x = sp["draw_w"] * dist * eased
+            shift_y = sp["draw_h"] * dist * eased
+            if direction == "left":
+                dx = shift_x
+            elif direction == "right":
+                dx = -shift_x
+            elif direction == "up":
+                dy = shift_y
             else:
-                dx = 0.0
-                dy = (1.0 - ent) * (-160 if i % 2 == 0 else 160)
-            scale = 1.0 + 0.03 * t_norm
-            _paste_transformed_sprite(canvas, sp["sprite"], sp["cx"] + dx, sp["cy"] + dy, scale=scale, opacity=min(1.0, ent * 1.4))
+                dy = -shift_y
+        if pname == "panoramic_fade":
+            fade_frac = max(0.05, min(0.25, float(params.get("fade", 0.18))))
+            opacity = min(1.0, t_norm / fade_frac) * min(1.0, (1.0 - t_norm) / fade_frac)
+    elif pname == "shake":
+        inten = min(6.0, float(params.get("intensity", 6.0)))
+        freq = min(10.0, float(params.get("frequency", 10.0)))
+        w = 2.0 * math.pi * freq * t_s
+        dx = inten * math.sin(w * 1.03)
+        dy = inten * math.cos(w * 0.87)
+        scale = min(max_sc, 1.02)
+    elif pname == "action_tilt":
+        # Strictly upright 0-deg punch (no diagonal rotation)
+        punch = min(1.06, max(1.0, float(params.get("punch", 1.06))))
+        snap = _ease_out_cubic(min(1.0, t_s / 0.22))
+        scale = min(max_sc, punch - (punch - 1.01) * snap)
+    elif pname == "kinetic_jitter":
+        inten = min(7.0, float(params.get("intensity", 7.0)))
+        decay = min(0.30, max(0.05, float(params.get("decay", 0.25))))
+        env = inten * math.exp(-t_s / max(0.08, decay * dur_s))
+        dx = env * math.sin(2.0 * math.pi * 16.0 * t_s)
+        dy = env * math.cos(2.0 * math.pi * 14.0 * t_s + 0.7)
+        scale = min(max_sc, 1.05 - 0.04 * _ease_out_cubic(min(1.0, t_s / 0.22)))
+    elif pname == "hud_popup":
+        scale = min(max_sc, 1.0 + 0.05 * t_norm)
 
-    elif pname == "floating_panels":
-        tilt_max = float(params.get("tilt", 4.0))
-        drift = float(params.get("drift", 6.0))
-        period = max(3.0, float(params.get("period", 10.0)))
-        for i, sp in enumerate(sprites):
-            phase = 2.0 * math.pi * (t_s / period) + i * 1.3
-            ang = (tilt_max if i % 2 == 0 else -tilt_max) * 0.75 + math.sin(phase) * (tilt_max * 0.35)
-            dy = math.sin(phase) * drift * 1.6
-            dx = math.cos(phase * 0.7) * drift
-            ent = _ease_out_cubic(min(1.0, (t_s - i * 0.14) / 0.30)) if t_s > i * 0.14 else 0.0
-            _paste_transformed_sprite(canvas, sp["sprite"], sp["cx"] + dx, sp["cy"] + dy, scale=1.0 + 0.02 * t_norm, angle_deg=ang, opacity=ent)
+    max_dx = CANVAS_W * OVERSCAN + max(0.0, (sp["draw_w"] * scale - CANVAS_W) * 0.45)
+    if not sp.get("tall_strip"):
+        max_dy = CANVAS_H * OVERSCAN + max(0.0, (sp["draw_h"] * scale - CANVAS_H) * 0.45)
+        dy = max(-max_dy, min(max_dy, dy))
+    dx = max(-max_dx, min(max_dx, dx))
 
-    elif pname == "horizontal_slices":
-        drift = float(params.get("drift", 0.05))
-        lead = params.get("lead", "left")
-        base_dir = -1.0 if lead == "left" else 1.0
-        for i, sp in enumerate(sprites):
-            sign = base_dir if i % 2 == 0 else -base_dir
-            travel = sign * (t_norm - 0.5) * drift * CANVAS_W * 0.75
-            _paste_transformed_sprite(canvas, sp["sprite"], sp["cx"] + travel, sp["cy"], scale=1.0 + drift * 0.25)
-
-    else:
-        # Single-panel presets
-        sp = sprites[0]
-        cx, cy = sp["cx"], sp["cy"]
-        max_sc = sp["max_scale"]
-        scale = 1.0
-        angle = 0.0
-        opacity = 1.0
-        focus = (0.5, 0.5)
-        dx, dy = 0.0, 0.0
-
-        if pname == "hold":
-            scale = min(max_sc, 1.0 + HOLD_PUSH_PER_S * t_s)
-        elif pname == "zoom":
-            f0 = min(max_sc, float(params.get("from", 1.0)))
-            f1 = min(max_sc, float(params.get("to", 1.15)))
-            focus = tuple(params.get("focus") or (0.5, 0.5))
-            scale = f0 + (f1 - f0) * _ease_in_out_cubic(t_norm)
-        elif pname in ("pan", "panoramic_fade"):
-            direction = params.get("direction", "right")
-            dist = float(params.get("distance", 0.12 if pname == "panoramic_fade" else 0.08))
-            eased = _ease_in_out_cubic(t_norm) - 0.5
-            # Allow long vertical scroll for tall webtoon strips when direction is up/down
-            if sp.get("tall_strip") and direction in ("up", "down"):
-                span_y = max(40.0, sp["sprite"].height - int(CANVAS_H * (1.0 - 2 * SAFE_MARGIN)))
-                shift = (0.5 - _ease_in_out_cubic(t_norm)) * span_y
-                dy = shift if direction == "down" else -shift
-            else:
-                scale = min(max_sc, 1.0 + dist * 0.65)
-                shift_x = sp["draw_w"] * dist * eased
-                shift_y = sp["draw_h"] * dist * eased
-                if direction == "left":
-                    dx = shift_x
-                elif direction == "right":
-                    dx = -shift_x
-                elif direction == "up":
-                    dy = shift_y
-                else:
-                    dy = -shift_y
-            if pname == "panoramic_fade":
-                fade_frac = max(0.05, float(params.get("fade", 0.2)))
-                opacity = min(1.0, t_norm / fade_frac) * min(1.0, (1.0 - t_norm) / fade_frac)
-        elif pname == "shake":
-            inten = min(10.0, float(params.get("intensity", 10.0)))
-            freq = min(12.0, float(params.get("frequency", 12.0)))
-            w = 2.0 * math.pi * freq * t_s
-            dx = inten * math.sin(w * 1.03)
-            dy = inten * math.cos(w * 0.87)
-            scale = min(max_sc, 1.03)
-        elif pname == "action_tilt":
-            target_ang = max(-5.0, min(5.0, float(params.get("angle", 5.0))))
-            punch = min(1.10, max(1.0, float(params.get("punch", 1.10))))
-            snap = _ease_out_cubic(min(1.0, t_s / 0.22))
-            scale = min(max_sc, punch - (punch - 1.02) * snap)
-            angle = target_ang * snap
-        elif pname == "kinetic_jitter":
-            inten = min(14.0, float(params.get("intensity", 14.0)))
-            decay = min(0.35, max(0.05, float(params.get("decay", 0.35))))
-            env = inten * math.exp(-t_s / max(0.08, decay * dur_s))
-            dx = env * math.sin(2.0 * math.pi * 18.0 * t_s)
-            dy = env * math.cos(2.0 * math.pi * 15.0 * t_s + 0.7)
-            scale = min(max_sc, 1.08 - 0.06 * _ease_out_cubic(min(1.0, t_s / 0.25)))
-        elif pname == "hud_popup":
-            scale = min(max_sc, 1.0 + 0.06 * t_norm)
-
-        # Overscan safety clamp so single panel never slides far past 3% margin
-        max_dx = CANVAS_W * OVERSCAN + max(0.0, (sp["draw_w"] * scale - CANVAS_W) * 0.45)
-        if not sp.get("tall_strip"):
-            max_dy = CANVAS_H * OVERSCAN + max(0.0, (sp["draw_h"] * scale - CANVAS_H) * 0.45)
-            dy = max(-max_dy, min(max_dy, dy))
-        dx = max(-max_dx, min(max_dx, dx))
-
-        _paste_transformed_sprite(
-            canvas, sp["sprite"], cx + dx, cy + dy, scale=scale, angle_deg=angle, opacity=opacity, src_focus=focus
+    _paste_transformed_sprite(
+        canvas, sp["sprite"], cx + dx, cy + dy, scale=scale, angle_deg=0.0, opacity=opacity, src_focus=focus
+    )
+    if pname == "hud_popup":
+        _draw_hud_popup(
+            canvas,
+            params.get("text", "SYSTEM ALERT"),
+            params.get("position", "top"),
+            params.get("accent", "#3ad6ff"),
+            t_norm,
         )
-        if pname == "hud_popup":
-            _draw_hud_popup(
-                canvas,
-                params.get("text", "SYSTEM ALERT"),
-                params.get("position", "top"),
-                params.get("accent", "#3ad6ff"),
-                t_norm,
-            )
 
     return _apply_continuous_ambient(canvas.convert("RGB"), ambient, global_t)
 
 
 def _prepare_beat_assets(beat: dict, panels_by_id: dict[str, dict], job_dir: Path) -> tuple[Image.Image, list[dict]]:
-    """Precompute blurred backdrop + drop-shadowed panel sprites once per beat."""
+    """Precompute blurred backdrop + upright trimmed full-height panel sprites once per beat."""
     pids = beat["panel_ids"]
-    raw_imgs = [Image.open(job_dir / panels_by_id[pid]["image_path"]).convert("RGB") for pid in pids]
-    backdrop = _make_blurred_backdrop(raw_imgs[0])
+    raw_imgs = [
+        _trim_white_gutter_overhang(Image.open(job_dir / panels_by_id[pid]["image_path"]).convert("RGB"))
+        for pid in pids
+    ]
     pname = beat["preset"]["name"]
     params = beat["preset"].get("params") or {}
+    backdrop = _make_blurred_backdrop(raw_imgs[0])
     sprites: list[dict] = []
 
-    safe_w = int(round(CANVAS_W * (1.0 - 2 * SAFE_MARGIN)))
-    safe_h = int(round(CANVAS_H * (1.0 - 2 * SAFE_MARGIN)))
+    if len(raw_imgs) >= 2:
+        for im in raw_imgs:
+            dw, dh = _fit_contain_size(im.width, im.height, CANVAS_W, CANVAS_H)
+            max_sc = min(MAX_UPSCALE, max(1.0, (im.width * MAX_UPSCALE) / max(1, dw)))
+            sprites.append({
+                "sprite": _panel_with_shadow(im, dw, dh, pad=16, radius=10),
+                "backdrop": _make_blurred_backdrop(im),
+                "cx": CANVAS_W / 2,
+                "cy": CANVAS_H / 2,
+                "draw_w": dw,
+                "draw_h": dh,
+                "max_scale": max_sc,
+                "tall_strip": False,
+            })
+        return backdrop, sprites
 
-    if pname == "split_screen" and len(raw_imgs) >= 2:
-        orient = params.get("orientation", "vertical")
-        n = len(raw_imgs)
-        box_w = int(round(CANVAS_W * 0.92))
-        box_h = int(round(CANVAS_H * 0.88))
-        x0 = (CANVAS_W - box_w) // 2
-        y0 = (CANVAS_H - box_h) // 2
-        if orient == "vertical":
-            slot_w = (box_w - MULTI_GUTTER_X * (n - 1)) // n
-            for i, im in enumerate(raw_imgs):
-                dw, dh = _fit_contain_size(im.width, im.height, slot_w, box_h)
-                sprites.append({"sprite": _panel_with_shadow(im, dw, dh), "cx": x0 + i * (slot_w + MULTI_GUTTER_X) + slot_w / 2, "cy": CANVAS_H / 2, "draw_w": dw, "draw_h": dh, "max_scale": MAX_UPSCALE, "tall_strip": False})
-        else:
-            slot_h = (box_h - MULTI_GUTTER_Y * (n - 1)) // n
-            for i, im in enumerate(raw_imgs):
-                dw, dh = _fit_contain_size(im.width, im.height, box_w, slot_h)
-                sprites.append({"sprite": _panel_with_shadow(im, dw, dh), "cx": CANVAS_W / 2, "cy": y0 + i * (slot_h + MULTI_GUTTER_Y) + slot_h / 2, "draw_w": dw, "draw_h": dh, "max_scale": MAX_UPSCALE, "tall_strip": False})
-
-    elif pname == "floating_panels" and len(raw_imgs) >= 2:
-        n = len(raw_imgs)
-        slot_w = int(round((CANVAS_W * 0.90) / n))
-        box_h = int(round(CANVAS_H * 0.78))
-        span = CANVAS_W * 0.72
-        left_cx = (CANVAS_W - span) / 2 + span / (2 * n)
-        for i, im in enumerate(raw_imgs):
-            dw, dh = _fit_contain_size(im.width, im.height, slot_w, box_h)
-            cx = left_cx + i * (span / n)
-            cy = CANVAS_H / 2 + (-26 if i % 2 == 0 else 26)
-            sprites.append({"sprite": _panel_with_shadow(im, dw, dh, pad=30, radius=16), "cx": cx, "cy": cy, "draw_w": dw, "draw_h": dh, "max_scale": MAX_UPSCALE, "tall_strip": False})
-
-    elif pname == "horizontal_slices" and len(raw_imgs) >= 2:
-        n = len(raw_imgs)
-        box_w = int(round(CANVAS_W * 0.88))
-        box_h = int(round(CANVAS_H * 0.86))
-        slot_h = (box_h - MULTI_GUTTER_Y * (n - 1)) // n
-        y0 = (CANVAS_H - box_h) // 2
-        for i, im in enumerate(raw_imgs):
-            dw, dh = _fit_contain_size(im.width, im.height, box_w, slot_h)
-            sprites.append({"sprite": _panel_with_shadow(im, dw, dh), "cx": CANVAS_W / 2, "cy": y0 + i * (slot_h + MULTI_GUTTER_Y) + slot_h / 2, "draw_w": dw, "draw_h": dh, "max_scale": MAX_UPSCALE, "tall_strip": False})
-
+    im = raw_imgs[0]
+    direction = params.get("direction", "right")
+    tall_strip = (im.height / max(1, im.width)) > 1.75 and pname in ("pan", "panoramic_fade") and direction in ("up", "down")
+    if tall_strip:
+        target_w = min(CANVAS_W, int(round(im.width * MAX_UPSCALE)), 1120)
+        target_h = max(2, int(round(im.height * (target_w / im.width))))
+        dw, dh = target_w, target_h
     else:
-        im = raw_imgs[0]
-        direction = params.get("direction", "right")
-        tall_strip = (im.height / max(1, im.width)) > 1.75 and pname in ("pan", "panoramic_fade") and direction in ("up", "down")
-        if tall_strip:
-            # Keep tall webtoon strip readable at comfortable width (<= MAX_UPSCALE) for vertical traversal
-            target_w = min(safe_w, int(round(im.width * MAX_UPSCALE)), 1280)
-            target_h = max(2, int(round(im.height * (target_w / im.width))))
-            dw, dh = target_w, target_h
-        else:
-            dw, dh = _fit_contain_size(im.width, im.height, safe_w, safe_h)
-        max_sc = min(MAX_UPSCALE, max(1.0, (im.width * MAX_UPSCALE) / max(1, dw)))
-        sprites.append({"sprite": _panel_with_shadow(im, dw, dh), "cx": CANVAS_W / 2, "cy": CANVAS_H / 2, "draw_w": dw, "draw_h": dh, "max_scale": max_sc, "tall_strip": tall_strip})
-
+        dw, dh = _fit_contain_size(im.width, im.height, CANVAS_W, CANVAS_H)
+    max_sc = min(MAX_UPSCALE, max(1.0, (im.width * MAX_UPSCALE) / max(1, dw)))
+    sprites.append({
+        "sprite": _panel_with_shadow(im, dw, dh, pad=16, radius=10),
+        "backdrop": backdrop,
+        "cx": CANVAS_W / 2,
+        "cy": CANVAS_H / 2,
+        "draw_w": dw,
+        "draw_h": dh,
+        "max_scale": max_sc,
+        "tall_strip": tall_strip,
+    })
     return backdrop, sprites
 
 

@@ -34,11 +34,12 @@ Ported from `Project_Jumbo` (`episode.ts`, `backdrop.py`, `framing.ts`):
 - **Output Canvas**: `1920 × 1080` (16:9), `30 fps`, base background `#0b0b10` (near-black obsidian).
 - **Blurred Pillar-Box Backdrop**:
   - Scale the beat's primary panel image to **120% cover** (`2304 × 1296` bounding box) behind the foreground panel.
-  - Pre-render optimization (for fast FFmpeg compositing): downscale to `480 px` width first, apply Gaussian blur scaled proportionally to **`40 px` at 1080p**, then apply **`brightness = 0.40`** and **`saturation = 1.20`**. Upscaling this blurred backdrop to `1920 × 1080` preserves identical visual softness at a fraction of render cost.
-- **Foreground Panel Safe Zone & Margins**:
-  - Fit single foreground panels inside `1920 × 1080` with `6%` viewport padding (`fitContain` margin `0.06`, usable box `1689 × 950` approx.) and a soft drop shadow over the blurred backdrop.
-  - **Overscan Cap (`OVERSCAN = 0.03`)**: During camera motion, a single panel may travel at most `3%` past the frame edge—never slice off important faces or speech bubbles.
-  - **Upscale Guard (`MAX_UPSCALE = 2.0`)**: Never magnify a panel or tight crop beyond **`2.0×` its native source pixel resolution**. Low-resolution crops must display smaller over the blurred backdrop rather than looking blocky or blurry.
+  - Pre-render optimization (for fast FFmpeg compositing): downscale to `480 px` width first, apply Gaussian blur scaled proportionally to **`40–44 px` at 1080p**, then apply **`brightness = 0.52`** and **`saturation = 1.12`** (balanced color-harmonized pillarbox matching `-WvA5a9AtP8`).
+- **Clean Upright Full-Height Framing (`visual-clean-v2`):**
+  - Keep panels **strictly upright (`0°`)**—zero tilted cards or rotated impact angles.
+  - Fit single upright panels **flush full-height (`1080 px`, `0%` top/bottom padding)** centered horizontally with a subtle crisp edge shadow over the blurred backdrop (capped at `MAX_UPSCALE = 2.0`). Multi-panel storyboard beats (`split_screen`, `floating_panels`, `horizontal_slices`) sequence their panels cleanly one upright full-height panel at a time rather than tilted/sliding collages.
+  - **Render-Time White-Gutter Overhang Trim:** Before compositing, auto-trim overhanging white top/bottom gutter strips (e.g. bubbles dangling outside the drawn panel border) while keeping raw `panels/` PNGs untouched.
+  - **Overscan Cap (`OVERSCAN = 0.02`)** and **`MAX_UPSCALE = 2.0`** remain enforced.
 - **Speech Bubbles & Watermark**:
   - Keep original English speech bubbles and stylized SFX intact (`hide_bubbles = false` by default).
   - Keep the frame clean (no intrusive Subscribe stickers). If a channel watermark is enabled, restrict it to bottom-right text at low opacity (`0.35–0.55`).
