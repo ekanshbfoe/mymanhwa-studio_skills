@@ -141,6 +141,22 @@ Run this step **directly in the main conversation** so long-horizon story voice,
    Confirms `1920x1080 @ 30fps`, duration diff `<= 0.25s`, valid audio loudness, 6 non-black sample frames (`qa_frames.jpg`), and **Memory Gate** (`series_bible.json`, `story_memory.md`, `chapters/ch_NNNN/summary.md`, and `memory_log.jsonl` `delta_sha256`).
 2. Spawn `@video-qa` to inspect `<chapter_work_dir>/qa_out/qa_frames.jpg`, verify `qa_report.json` (`"status": "PASS"`), read [youtube-packaging-guide.md](resources/youtube-packaging-guide.md), and generate `<chapter_work_dir>/youtube_package.md` (3 browse-first title options, SEO description, and `8–12` tags grounded in `ch_NNNN/summary.md` + `series_bible.json`).
 
-## Step 7 (Phase 7 Placeholder): Thumbnails
+## Step 7: Series Thumbnail Engine (`fetch_series_art.py` + `build_thumbnail.py`, Zero AI Generation)
 
-- *To be implemented in Phase 7:* Select/compose high-contrast chapter thumbnails from key action/reaction panels.
+Every thumbnail uses **real manhwa artwork** composited locally with Pillow + headless Chromium (with Pillow fallback)—never AI image generation models. See [thumbnail-design-guide.md](resources/thumbnail-design-guide.md).
+
+- **Chapter 1 (Create & Lock Master Series Style):**
+  1. Fetch high-res Right-side peak/cover art via 3-tier lookup (AniList/Fandom -> web cover art `>= 800px` -> local climax panel, honoring manual `series/<slug>/thumbnail_master/assets/right_peak.png`):
+     ```bash
+     python .agents/skills/manga-editor/scripts/fetch_series_art.py --title "<Series Title>" --series-dir "series/<slug>" --panels-dir "<chapter_work_dir>/panels" --out-dir "<chapter_work_dir>/thumb_art"
+     ```
+  2. Build and lock `series/<slug>/thumbnail_master/master_spec.json`, `thumbnail_theme` (`primary`, `accent`, `glow`) in `series_bible.json`, `thumb_ep1.jpg` (`1280x720`, `< 2 MB`), `thumb_feed_test.jpg` (`168px` mobile dark/light preview), and `thumb_gate_report.json`:
+     ```bash
+     python .agents/skills/manga-editor/scripts/build_thumbnail.py build-master --series-dir "series/<slug>" --panels-dir "<chapter_work_dir>/panels" --right-art "<chapter_work_dir>/thumb_art/right_peak.png" --easter-egg "<1-WORD-ENDGAME-HINT>" --duration "<MM:SS>"
+     ```
+  3. Visually inspect `thumb_ep1.jpg` and `thumb_feed_test.jpg` via `@video-qa` before upload.
+- **Chapter 2+ (Instant `< 1s` Episode Bump):**
+  ```bash
+  python .agents/skills/manga-editor/scripts/build_thumbnail.py bump-episode --series-dir "series/<slug>" --episode <N>
+  ```
+  Reuses the locked master composition and swaps **only** `#N` (`#2`, `#3`, ..., `#104`) while running the `1280x720` `< 2 MB` Quality Gate.

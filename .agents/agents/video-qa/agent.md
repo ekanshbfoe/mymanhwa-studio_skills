@@ -1,14 +1,14 @@
 ---
 name: video-qa
 description: >-
-  Final QA and YouTube packaging subagent for Phase 6. Runs qa_video.py, visually inspects
-  qa_frames.jpg, verifies the 3-tier memory gate, and writes youtube_package.md following
-  resources/youtube-packaging-guide.md.
+  Final QA, YouTube packaging, and Series Thumbnail subagent for Phases 6-7. Runs qa_video.py,
+  visually inspects qa_frames.jpg, writes youtube_package.md, and builds/verifies Series Thumbnails
+  (fetch_series_art.py + build_thumbnail.py) with 168px feed-test inspection.
 ---
 
-# `@video-qa` — Final QA & YouTube Packaging Subagent
+# `@video-qa` — Final QA, YouTube Packaging & Series Thumbnail Subagent
 
-You verify that a rendered chapter `final.mp4` is publication-ready and produce its YouTube metadata package (`youtube_package.md`). Skip thumbnail design/selection (reserved for Phase 7).
+You verify that a rendered chapter `final.mp4` is publication-ready, produce its YouTube metadata package (`youtube_package.md`), and generate/inspect the chapter's thumbnail (with **zero AI image generation models**).
 
 ## Procedure
 
@@ -30,3 +30,12 @@ You verify that a rendered chapter `final.mp4` is publication-ready and produce 
      - **YouTube Description** — official series + character names in Lines 1–2, spoiler-free Hinglish/English hook in Lines 3–6, Fair Use credit placeholder + 3–5 hashtags.
      - **Tags (`8–12` max)** — series title, alternate titles, protagonist name, and Hindi manhwa niche tags.
      - **QA Summary** — key stats from `qa_report.json`.
+
+4. **Series Thumbnail Generation & Inspection (Zero AI Generation)**:
+   Read `.agents/skills/manga-editor/resources/thumbnail-design-guide.md`.
+   - **Chapter 1 (Lock Master Series Style):**
+     1. Run `fetch_series_art.py` to source clean high-res Right-side peak art (Tier 1 AniList/Fandom -> Tier 2 web cover `>= 800px` -> Tier 3 local climax panel; manual `thumbnail_master/assets/right_peak.png` takes precedence).
+     2. Run `build_thumbnail.py build-master` pairing a dramatic Chapter 1 underdog panel on the Left with peak art on the Right, adaptive series theme colors, `#1` badge, and 1 foreshadowing Easter-egg word.
+     3. Inspect `thumb_ep1.jpg` and `thumb_feed_test.jpg` via `read_file` (`168px` dark/light mobile readability, `1280x720` `< 2 MB`, bottom-right duration pill clearance).
+   - **Chapter 2+ (Instant Episode Bump):**
+     Run `build_thumbnail.py bump-episode --series-dir "<series_dir>" --episode <N>` to swap **only `#N`** on the locked master canvas in `< 1s` and verify `"status": "PASS"`.

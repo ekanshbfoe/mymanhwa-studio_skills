@@ -746,9 +746,43 @@ class MemoryDelta(BaseModel):
         return cleaned
 
 
+class ThumbnailTheme(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    primary: str = Field(..., pattern=r"^#[0-9a-fA-F]{6}$")
+    accent: str = Field(..., pattern=r"^#[0-9a-fA-F]{6}$")
+    glow: str = Field(..., pattern=r"^#[0-9a-fA-F]{6}$")
+
+
+class ThumbnailMasterInfo(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    spec_path: str = Field(..., min_length=1, max_length=400)
+    easter_egg: str = Field(..., min_length=1, max_length=40)
+    last_episode: int = Field(default=1, ge=1)
+    render_engine: str = Field(default="chromium", min_length=1, max_length=40)
+
+
+class SeriesBible(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    schema_version: Literal[1] = 1
+    series_slug: str = Field(..., min_length=1, max_length=120)
+    title: str = Field(..., min_length=1, max_length=200)
+    created_at: str = Field(..., min_length=1)
+    updated_at: str = Field(..., min_length=1)
+    characters: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    merged_aliases: dict[str, str] = Field(default_factory=dict)
+    terms: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    arcs: list[dict[str, Any]] = Field(default_factory=list)
+    thumbnail_theme: ThumbnailTheme | None = None
+    thumbnail_master: ThumbnailMasterInfo | None = None
+
+
 STAGE_MODELS: dict[str, type[BaseModel]] = {
     "panels": PanelsManifest,
     "storyboard": StoryboardDoc,
     "timeline": TimelineDoc,
     "memory_delta": MemoryDelta,
+    "series_bible": SeriesBible,
 }
