@@ -65,6 +65,15 @@ TEMPO_FACTOR = float(os.environ.get("MANGA_TEMPO", "1.10"))
 _raw_max_beats = os.environ.get("MAX_BEATS", "").strip()
 MAX_BEATS: int | None = int(_raw_max_beats) if _raw_max_beats and int(_raw_max_beats) > 0 else None
 
+# Safe tunnel-free two-way dataset-polling hold configuration
+HOLD_IDLE_SECONDS = int(os.environ.get("HOLD_IDLE_SECONDS", "0"))
+POLL_INTERVAL_SECONDS = max(1, int(os.environ.get("POLL_INTERVAL_SECONDS", "30")))
+QUEUE_DATASET_REF = os.environ.get("QUEUE_DATASET_REF", "").strip()
+STATUS_DATASET_REF = os.environ.get("STATUS_DATASET_REF", "").strip()
+TRANSPORT_DIR = os.environ.get("MANGA_TRANSPORT_DIR", "").strip()
+DRY_SYNTH = os.environ.get("MANGA_DRY_SYNTH", "0").strip().lower() in ("1", "true", "yes")
+KAGGLE_API = "https://api.kaggle.com/v1"
+
 REPO = "sakasegawa/drama-3-GGUF"
 REVISION = "9a01354d04ab6eb521bc9cdfc56ab6824c474af2"
 FILES = {
@@ -1019,67 +1028,458 @@ def stitch_beats_and_build_timeline(
     return timeline_doc, total_s, sample_rate
 
 
-async def run_pipeline() -> None:
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
-    BEATS_DIR.mkdir(parents=True, exist_ok=True)
-    start_watchdog()
-    gpu_count = setup_gpu_env()
-    storyboard = load_storyboard()
-    catalog = load_catalog()
+def _utc_iso(ts: float | None = None) -> str:
+    import datetime
+
+    dt = datetime.datetime.fromtimestamp(ts if ts is not None else time.time(), tz=datetime.timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def resolve_worker_kaggle_token() -> str | None:
+    """Resolve Kaggle Bearer API token from env, Kaggle Secrets, or mounted input files."""
+    if os.environ.get("KAGGLE_API_TOKEN"):
+        return os.environ["KAGGLE_API_TOKEN"].strip()
+    try:
+        from kaggle_secrets import UserSecretsClient  # type: ignore
+
+        secret = UserSecretsClient().get_secret("KAGGLE_API_TOKEN")
+        if secret:
+            return str(secret).strip()
+    except Exception:
+        pass
+    for pat in ("/kaggle/input/**/kaggle_token", "/kaggle/input/**/access_token"):
+        for match in sorted(glob.glob(pat, recursive=True)):
+            if os.path.isfile(match):
+                tok = Path(match).read_text(encoding="utf-8").strip()
+                if tok:
+                    return tok
+    return None
+
+
+class TwoWayExchange:
+    """Tunnel-free queue reader & status/output publisher via Kaggle Datasets or local transport dir."""
+
+    def __init__(self, queue_ref: str, status_ref: str, transport_dir: str = "", token: str | None = None) -> None:
+        self.queue_ref = queue_ref
+        self.status_ref = status_ref
+        self.local_root = Path(transport_dir) if transport_dir else None
+        self.token = token or (None if self.local_root else resolve_worker_kaggle_token())
+        self.status_doc: dict = {
+            "schema_version": 1,
+            "session_state": "running",
+            "event": "init",
+            "active_chapter": None,
+            "updated_at": _utc_iso(),
+            "hold_idle_seconds": HOLD_IDLE_SECONDS,
+            "hold_expires_at": None,
+            "idle_seconds_left": 0.0,
+            "chapters": {},
+        }
+        self._published_files: dict[str, Path] = {}
+        self._seen_queue_version: int = 0
+
+    def enabled(self) -> bool:
+        return bool(self.local_root or (self.queue_ref and self.token) or (self.status_ref and self.token))
+
+    def _kaggle_post(self, service: str, method: str, body: dict, raw_bytes: bool = False):
+        import urllib.request
+
+        req = urllib.request.Request(
+            f"{KAGGLE_API}/{service}/{method}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            payload = resp.read()
+            return payload if raw_bytes else json.loads(payload.decode("utf-8") or "{}")
+
+    def _download_kaggle_file(self, dataset_ref: str, file_name: str) -> bytes | None:
+        import urllib.error
+
+        owner, slug = dataset_ref.split("/", 1)
+        try:
+            return self._kaggle_post(
+                "datasets.DatasetApiService",
+                "DownloadDataset",
+                {"ownerSlug": owner, "datasetSlug": slug, "fileName": file_name, "raw": True},
+                raw_bytes=True,
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 404):
+                return None
+            raise
+
+    def _upload_kaggle_status(self, file_map: dict[str, bytes]) -> None:
+        import urllib.request
+
+        if not (self.status_ref and self.token and "/" in self.status_ref):
+            return
+        owner, slug = self.status_ref.split("/", 1)
+        tokens = []
+        for fname, data in file_map.items():
+            start = self._kaggle_post(
+                "blobs.BlobApiService",
+                "StartBlobUpload",
+                {"type": "DATASET", "name": fname, "contentLength": len(data)},
+            )
+            req = urllib.request.Request(start["createUrl"], data=data, method="PUT")
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                if resp.status not in (200, 201):
+                    raise RuntimeError(f"Status blob PUT failed for {fname}: HTTP {resp.status}")
+            tokens.append({"token": start["token"]})
+        try:
+            res = self._kaggle_post(
+                "datasets.DatasetApiService",
+                "CreateDatasetVersion",
+                {
+                    "ownerSlug": owner,
+                    "datasetSlug": slug,
+                    "body": {"versionNotes": f"status:{self.status_doc['event']}", "deleteOldVersions": True, "files": tokens},
+                },
+            )
+        except Exception:
+            res = self._kaggle_post(
+                "datasets.DatasetApiService",
+                "CreateDataset",
+                {
+                    "ownerSlug": owner,
+                    "slug": slug,
+                    "title": slug,
+                    "licenseName": "CC0-1.0",
+                    "isPrivate": True,
+                    "files": tokens,
+                },
+            )
+        if res.get("error"):
+            REPORT["warnings"].append(f"status push warning: {res['error']}")
+
+    def register_chapter_outputs(self, chapter_id: str, ch_dir: Path, voice_path: Path | None = None) -> None:
+        for src_name, dst_name in (
+            ("voice.wav", f"{chapter_id}_voice.wav"),
+            ("timeline.json", f"{chapter_id}_timeline.json"),
+            ("report.json", f"{chapter_id}_report.json"),
+        ):
+            p = ch_dir / src_name
+            if p.is_file():
+                self._published_files[dst_name] = p
+        if voice_path and voice_path.is_file():
+            self._published_files["narrator_female.voice.gguf"] = voice_path
+
+    def publish_status(self, event: str, session_state: str, **fields) -> None:
+        self.status_doc["event"] = event
+        self.status_doc["session_state"] = session_state
+        self.status_doc["updated_at"] = _utc_iso()
+        for k, v in fields.items():
+            self.status_doc[k] = v
+
+        status_bytes = json.dumps(self.status_doc, ensure_ascii=False, indent=2).encode("utf-8")
+        # Always write a local copy under WORK_DIR for log inspection & fallback
+        (WORK_DIR / "status.json").write_bytes(status_bytes)
+
+        if self.local_root is not None:
+            st_dir = self.local_root / "status"
+            st_dir.mkdir(parents=True, exist_ok=True)
+            for fname, src in self._published_files.items():
+                dst = st_dir / fname
+                if src.is_file() and (not dst.is_file() or dst.stat().st_size != src.stat().st_size):
+                    shutil.copy2(src, dst)
+            tmp_st = st_dir / "status.json.tmp"
+            tmp_st.write_bytes(status_bytes)
+            for _ in range(8):
+                try:
+                    tmp_st.replace(st_dir / "status.json")
+                    break
+                except PermissionError:
+                    time.sleep(0.05)
+            else:
+                (st_dir / "status.json").write_bytes(status_bytes)
+            return
+
+        if self.status_ref and self.token:
+            file_map = {"status.json": status_bytes}
+            # Include finished chapter artifacts alongside status snapshots
+            for fname, src in self._published_files.items():
+                if src.is_file():
+                    file_map[fname] = src.read_bytes()
+            try:
+                self._upload_kaggle_status(file_map)
+            except Exception as exc:
+                REPORT["warnings"].append(f"publish_status({event}) failed: {exc}")
+
+    def mark_picked_up(self, storyboard: dict, total_beats: int) -> None:
+        ch_id = storyboard["chapter_id"]
+        self.status_doc["chapters"][ch_id] = {
+            "state": "running",
+            "total_beats": total_beats,
+            "picked_up_at": _utc_iso(),
+        }
+        self.publish_status("picked_up", "running", active_chapter=ch_id, hold_expires_at=None, idle_seconds_left=0.0)
+        log_step("status_picked_up", chapter_id=ch_id, total_beats=total_beats)
+
+    def mark_completed(self, chapter_id: str, duration_s: float, retries: int, plain_fallbacks: int, warnings_count: int, ch_dir: Path, voice_path: Path | None) -> None:
+        prev = self.status_doc["chapters"].get(chapter_id, {})
+        self.status_doc["chapters"][chapter_id] = {
+            **prev,
+            "state": "completed",
+            "duration_s": round(duration_s, 3),
+            "retries": int(retries),
+            "plain_fallbacks": int(plain_fallbacks),
+            "warnings": int(warnings_count),
+            "voice_file": f"{chapter_id}_voice.wav",
+            "timeline_file": f"{chapter_id}_timeline.json",
+            "report_file": f"{chapter_id}_report.json",
+            "completed_at": _utc_iso(),
+        }
+        self.register_chapter_outputs(chapter_id, ch_dir, voice_path)
+        self.publish_status("completed", "running", active_chapter=chapter_id, last_completed=chapter_id)
+        log_step("status_completed", chapter_id=chapter_id, duration_s=round(duration_s, 3), retries=retries)
+
+    def poll_next_storyboard(self, rendered: set[str]) -> dict | None:
+        """Return next unrendered storyboard dict from queue dataset or local transport dir."""
+        if self.local_root is not None:
+            q_dir = self.local_root / "queue"
+            if not q_dir.is_dir():
+                return None
+            q_file = q_dir / "queue.json"
+            if q_file.is_file():
+                q_data = json.loads(q_file.read_text(encoding="utf-8-sig"))
+                for item in q_data.get("chapters", []):
+                    ch_id = item["chapter_id"]
+                    if ch_id in rendered:
+                        continue
+                    sb_path = q_dir / item.get("storyboard_file", f"{ch_id}_storyboard.json")
+                    if sb_path.is_file():
+                        return json.loads(sb_path.read_text(encoding="utf-8-sig"))
+            for p in sorted(q_dir.glob("*storyboard*.json")):
+                sb = json.loads(p.read_text(encoding="utf-8-sig"))
+                if sb.get("chapter_id") and sb["chapter_id"] not in rendered:
+                    return sb
+            return None
+
+        if not (self.queue_ref and self.token and "/" in self.queue_ref):
+            return None
+        raw_q = self._download_kaggle_file(self.queue_ref, "queue.json")
+        if raw_q:
+            q_data = json.loads(raw_q.decode("utf-8-sig"))
+            for item in q_data.get("chapters", []):
+                ch_id = item["chapter_id"]
+                if ch_id in rendered:
+                    continue
+                sb_name = item.get("storyboard_file", f"{ch_id}_storyboard.json")
+                raw_sb = self._download_kaggle_file(self.queue_ref, sb_name)
+                if raw_sb:
+                    return json.loads(raw_sb.decode("utf-8-sig"))
+        raw_single = self._download_kaggle_file(self.queue_ref, "storyboard.json")
+        if raw_single:
+            sb = json.loads(raw_single.decode("utf-8-sig"))
+            if sb.get("chapter_id") and sb["chapter_id"] not in rendered:
+                return sb
+        return None
+
+
+def _synthesize_dry_beat(beat: dict, beats_dir: Path) -> tuple[np.ndarray, int, dict]:
+    """Fast CPU-only deterministic PCM generator when MANGA_DRY_SYNTH=1."""
+    rate = 44100
+    dur = max(1.6, min(2.4, expected_seconds(beat.get("narration", "")) * 0.35 + 1.5))
+    t = np.arange(int(round(rate * dur)), dtype=np.float32) / rate
+    pcm = (np.sin(2.0 * np.pi * 240.0 * t) * 4000.0).astype("<i2")
+    write_pcm(beats_dir / f"{beat['beat_id']}.wav", pcm, rate)
+    meta = {
+        "beat_id": beat["beat_id"],
+        "attempts": 1,
+        "seed": BASE_SEED,
+        "plain": False,
+        "audio_duration_s": round(len(pcm) / rate, 4),
+        "trimmed_s": 0.0,
+        "cut_s": 0.0,
+        "tightened_s": 0.0,
+        "heard": 1.0,
+        "extra": 0.0,
+        "asr": "dry_synth",
+        "problem": None,
+    }
+    return pcm, rate, meta
+
+
+async def process_chapter(
+    storyboard: dict,
+    catalog: dict,
+    runner: Drama3Runner | None,
+    asr,
+    voice_path: Path | None,
+    tmp_dir: Path,
+    exchange: TwoWayExchange,
+    mirror_root: bool = False,
+) -> Path:
+    """Synthesize a single chapter, write outputs/<chapter_id>/, and emit picked_up/completed."""
+    chapter_id = storyboard["chapter_id"]
     all_beats = storyboard["beats"]
     beats_to_run = all_beats[:MAX_BEATS] if MAX_BEATS else all_beats
+
+    ch_dir = WORK_DIR / "outputs" / chapter_id
+    ch_beats_dir = ch_dir / "beats"
+    ch_beats_dir.mkdir(parents=True, exist_ok=True)
+
+    REPORT["chapter_id"] = chapter_id
     REPORT["max_beats"] = MAX_BEATS
+    REPORT["retry_count"] = 0
+    REPORT["plain_fallbacks"] = 0
+    REPORT["warnings"] = []
+    REPORT["beats"] = []
+
+    exchange.mark_picked_up(storyboard, len(beats_to_run))
     log_step(
-        "init",
-        chapter_id=storyboard["chapter_id"],
+        "chapter_start",
+        chapter_id=chapter_id,
         beats=len(beats_to_run),
         total_storyboard_beats=len(all_beats),
         max_beats=MAX_BEATS,
-        gpus=gpu_count,
     )
-
-    # Ensure HuggingFace Hub is installed
-    try:
-        import huggingface_hub  # noqa: F401
-    except ImportError:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], check=True)
-
-    asr = load_whisper(gpu_count)
-    log_step("whisper_ready", model="large-v3", gpus=gpu_count)
-
-    runner = Drama3Runner(quant=DEFAULT_QUANT)
-    await runner.start()
-    log_step("drama3_ready", quant=DEFAULT_QUANT, model_source=runner.model_source, sample_rate=runner.sample_rate)
-
-    tmp_dir = Path("/tmp/manga_voice_work")
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    voice_path = await ensure_female_voice(runner, asr, tmp_dir)
 
     beat_pcms: list[tuple[dict, np.ndarray, int, dict]] = []
     for idx, beat in enumerate(beats_to_run, start=1):
-        paced_pcm, rate, meta = await synthesize_beat(runner, asr, voice_path, beat, tmp_dir)
+        if DRY_SYNTH or runner is None:
+            paced_pcm, rate, meta = _synthesize_dry_beat(beat, ch_beats_dir)
+        else:
+            paced_pcm, rate, meta = await synthesize_beat(runner, asr, voice_path, beat, tmp_dir)
+            src_bw = BEATS_DIR / f"{beat['beat_id']}.wav"
+            if src_bw.is_file():
+                shutil.copy2(src_bw, ch_beats_dir / f"{beat['beat_id']}.wav")
         beat_pcms.append((beat, paced_pcm, rate, meta))
         REPORT["beats"].append(meta)
         if idx % 5 == 0 or idx == len(beats_to_run):
             elapsed_s = sum(max(len(p) / r + BEAT_PAUSE_S, MIN_BEAT_SECONDS) for _, p, r, _ in beat_pcms)
-            log_step("progress", done=idx, total=len(beats_to_run), elapsed_audio_s=round(elapsed_s, 2))
+            log_step("progress", chapter_id=chapter_id, done=idx, total=len(beats_to_run), elapsed_audio_s=round(elapsed_s, 2))
         else:
-            save_report()
+            save_report(ch_dir)
 
     timeline_doc, total_s, sample_rate = stitch_beats_and_build_timeline(
-        storyboard, beat_pcms, catalog, WORK_DIR
+        storyboard, beat_pcms, catalog, ch_dir
     )
     REPORT["total_duration_s"] = round(total_s, 3)
     REPORT["beat_count"] = len(timeline_doc["beats"])
     REPORT["sample_rate"] = sample_rate
+    save_report(ch_dir)
+
+    if mirror_root:
+        shutil.copy2(ch_dir / "voice.wav", WORK_DIR / "voice.wav")
+        shutil.copy2(ch_dir / "timeline.json", WORK_DIR / "timeline.json")
+        shutil.copy2(ch_dir / "report.json", WORK_DIR / "report.json")
+        BEATS_DIR.mkdir(parents=True, exist_ok=True)
+        for bw in ch_beats_dir.glob("*.wav"):
+            if not (BEATS_DIR / bw.name).is_file():
+                shutil.copy2(bw, BEATS_DIR / bw.name)
+
+    exchange.mark_completed(
+        chapter_id,
+        total_s,
+        REPORT["retry_count"],
+        REPORT["plain_fallbacks"],
+        len(REPORT["warnings"]),
+        ch_dir,
+        voice_path,
+    )
     log_step(
-        "done",
+        "chapter_done",
+        chapter_id=chapter_id,
         total_duration_s=round(total_s, 2),
         beat_count=len(timeline_doc["beats"]),
         retry_count=REPORT["retry_count"],
         plain_fallbacks=REPORT["plain_fallbacks"],
         warnings=len(REPORT["warnings"]),
     )
+    return ch_dir
+
+
+async def run_pipeline() -> None:
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    BEATS_DIR.mkdir(parents=True, exist_ok=True)
+    start_watchdog()
+    gpu_count = 0 if DRY_SYNTH else setup_gpu_env()
+    storyboard = load_storyboard()
+    catalog = load_catalog()
+    exchange = TwoWayExchange(QUEUE_DATASET_REF, STATUS_DATASET_REF, TRANSPORT_DIR)
+    log_step(
+        "init",
+        chapter_id=storyboard["chapter_id"],
+        gpus=gpu_count,
+        dry_synth=DRY_SYNTH,
+        hold_idle_seconds=HOLD_IDLE_SECONDS,
+        poll_interval_seconds=POLL_INTERVAL_SECONDS,
+        two_way_enabled=exchange.enabled(),
+    )
+
+    tmp_dir = Path("/tmp/manga_voice_work")
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    if DRY_SYNTH:
+        asr, runner = None, None
+        voice_path = WORK_DIR / "narrator_female.voice.gguf"
+        voice_path.write_bytes(b"DRY_VOICE_GGUF")
+    else:
+        try:
+            import huggingface_hub  # noqa: F401
+        except ImportError:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], check=True)
+        asr = load_whisper(gpu_count)
+        log_step("whisper_ready", model="large-v3", gpus=gpu_count)
+        runner = Drama3Runner(quant=DEFAULT_QUANT)
+        await runner.start()
+        log_step("drama3_ready", quant=DEFAULT_QUANT, model_source=runner.model_source, sample_rate=runner.sample_rate)
+        voice_path = await ensure_female_voice(runner, asr, tmp_dir)
+
+    rendered_chapters: set[str] = set()
+    await process_chapter(storyboard, catalog, runner, asr, voice_path, tmp_dir, exchange, mirror_root=True)
+    rendered_chapters.add(storyboard["chapter_id"])
+
+    # Safe tunnel-free two-way dataset-polling hold loop
+    exit_reason = "single_chapter_done"
+    if HOLD_IDLE_SECONDS > 0 and (QUEUE_DATASET_REF or TRANSPORT_DIR):
+        while True:
+            remaining_watchdog = WATCHDOG_MINUTES * 60 - (time.time() - T0)
+            if remaining_watchdog <= 60:
+                exit_reason = "watchdog_approaching"
+                break
+            hold_start = time.time()
+            hold_deadline = hold_start + min(HOLD_IDLE_SECONDS, max(0.0, remaining_watchdog - 30))
+            exchange.publish_status(
+                "idle_hold",
+                "idle_hold",
+                active_chapter=None,
+                hold_expires_at=_utc_iso(hold_deadline),
+                idle_seconds_left=round(hold_deadline - hold_start, 1),
+            )
+            log_step("idle_hold", hold_idle_seconds=HOLD_IDLE_SECONDS, poll_interval=POLL_INTERVAL_SECONDS)
+
+            claimed: dict | None = None
+            while time.time() < hold_deadline:
+                try:
+                    claimed = exchange.poll_next_storyboard(rendered_chapters)
+                except Exception as exc:
+                    REPORT["warnings"].append(f"queue poll error: {exc}")
+                if claimed is not None:
+                    break
+                sleep_s = min(POLL_INTERVAL_SECONDS, max(0.2, hold_deadline - time.time()))
+                if sleep_s > 0:
+                    await asyncio.sleep(sleep_s)
+
+            if claimed is None:
+                exit_reason = "idle_timeout"
+                break
+
+            await process_chapter(claimed, catalog, runner, asr, voice_path, tmp_dir, exchange, mirror_root=False)
+            rendered_chapters.add(claimed["chapter_id"])
+
+    exchange.publish_status(
+        "exited",
+        "exited",
+        active_chapter=None,
+        hold_expires_at=None,
+        idle_seconds_left=0.0,
+        exit_reason=exit_reason,
+    )
+    log_step("done", exit_reason=exit_reason, chapters_rendered=sorted(rendered_chapters))
 
 
 if __name__ == "__main__":
