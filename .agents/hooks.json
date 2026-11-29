@@ -1,0 +1,11 @@
+{
+  "manga-editor-compact-nudge": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python ./skills/manga-editor/scripts/compact_nudge_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}
