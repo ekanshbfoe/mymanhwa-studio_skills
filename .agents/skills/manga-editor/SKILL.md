@@ -132,6 +132,15 @@ Run this step **directly in the main conversation** so long-horizon story voice,
    python .agents/skills/manga-editor/scripts/prepare_kaggle_render_job.py verify --video "<chapter_work_dir>/render_out/final.mp4" --timeline "<chapter_work_dir>/voice_out/timeline.json"
    ```
 
-## Step 6 (Phase 6 Placeholder): Final QA (`@video-qa`)
+## Step 6: Final QA (`@video-qa`) & YouTube Packaging
 
-- *To be implemented in Phase 6:* Spawn `@video-qa` to spot-check rendered keyframes, pacing, subtitle-free framing, and audio/BGM balance before final delivery.
+1. Run deterministic video/audio/frame/memory QA on the rendered `final.mp4`:
+   ```bash
+   python .agents/skills/manga-editor/scripts/qa_video.py --video "<chapter_work_dir>/render_out/final.mp4" --timeline "<chapter_work_dir>/voice_out/timeline.json" --series-dir "series/<slug>" --out-dir "<chapter_work_dir>/qa_out"
+   ```
+   Confirms `1920x1080 @ 30fps`, duration diff `<= 0.25s`, valid audio loudness, 6 non-black sample frames (`qa_frames.jpg`), and **Memory Gate** (`series_bible.json`, `story_memory.md`, `chapters/ch_NNNN/summary.md`, and `memory_log.jsonl` `delta_sha256`).
+2. Spawn `@video-qa` to inspect `<chapter_work_dir>/qa_out/qa_frames.jpg`, verify `qa_report.json` (`"status": "PASS"`), read [youtube-packaging-guide.md](resources/youtube-packaging-guide.md), and generate `<chapter_work_dir>/youtube_package.md` (3 browse-first title options, SEO description, and `8–12` tags grounded in `ch_NNNN/summary.md` + `series_bible.json`).
+
+## Step 7 (Phase 7 Placeholder): Thumbnails
+
+- *To be implemented in Phase 7:* Select/compose high-contrast chapter thumbnails from key action/reaction panels.
