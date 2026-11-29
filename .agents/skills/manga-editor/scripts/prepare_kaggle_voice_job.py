@@ -169,6 +169,26 @@ def cmd_package(args: argparse.Namespace) -> int:
         return 1
 
     rendered = src.replace("__INLINE_STORYBOARD_B64__", sb_b64).replace("__INLINE_CATALOG_B64__", cat_b64)
+    if args.hold_seconds is not None:
+        rendered = rendered.replace(
+            'HOLD_IDLE_SECONDS = int(os.environ.get("HOLD_IDLE_SECONDS", "0"))',
+            f'HOLD_IDLE_SECONDS = int(os.environ.get("HOLD_IDLE_SECONDS", "{args.hold_seconds}"))',
+        )
+    if args.poll_seconds is not None:
+        rendered = rendered.replace(
+            'POLL_INTERVAL_SECONDS = max(1, int(os.environ.get("POLL_INTERVAL_SECONDS", "30")))',
+            f'POLL_INTERVAL_SECONDS = max(1, int(os.environ.get("POLL_INTERVAL_SECONDS", "{args.poll_seconds}")))',
+        )
+    if args.queue_dataset:
+        rendered = rendered.replace(
+            'QUEUE_DATASET_REF = os.environ.get("QUEUE_DATASET_REF", "").strip()',
+            f'QUEUE_DATASET_REF = os.environ.get("QUEUE_DATASET_REF", "{args.queue_dataset}").strip()',
+        )
+    if args.status_dataset:
+        rendered = rendered.replace(
+            'STATUS_DATASET_REF = os.environ.get("STATUS_DATASET_REF", "").strip()',
+            f'STATUS_DATASET_REF = os.environ.get("STATUS_DATASET_REF", "{args.status_dataset}").strip()',
+        )
 
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -279,6 +299,311 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _kaggle_download_file(owner: str, slug: str, file_name: str, token: str) -> bytes | None:
+    req = urllib.request.Request(
+        f"{KAGGLE_API}/datasets.DatasetApiService/DownloadDataset",
+        data=json.dumps({"ownerSlug": owner, "datasetSlug": slug, "fileName": file_name, "raw": True}).encode("utf-8"),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 404):
+            return None
+        raise
+
+
+def _kaggle_push_dataset_files(owner: str, slug: str, file_map: dict[str, bytes], token: str, notes: str) -> dict:
+    tokens = []
+    for fname, data in file_map.items():
+        start = _kaggle_post(
+            "blobs.BlobApiService",
+            "StartBlobUpload",
+            {"type": "DATASET", "name": fname, "contentLength": len(data)},
+            token,
+        )
+        put_req = urllib.request.Request(start["createUrl"], data=data, method="PUT")
+        with urllib.request.urlopen(put_req, timeout=180) as resp:
+            if resp.status not in (200, 201):
+                raise RuntimeError(f"Blob PUT failed for {fname}: HTTP {resp.status}")
+        tokens.append({"token": start["token"]})
+    try:
+        return _kaggle_post(
+            "datasets.DatasetApiService",
+            "CreateDatasetVersion",
+            {"ownerSlug": owner, "datasetSlug": slug, "body": {"versionNotes": notes, "deleteOldVersions": True, "files": tokens}},
+            token,
+        )
+    except urllib.error.HTTPError:
+        return _kaggle_post(
+            "datasets.DatasetApiService",
+            "CreateDataset",
+            {"ownerSlug": owner, "slug": slug, "title": slug, "licenseName": "CC0-1.0", "isPrivate": True, "files": tokens},
+            token,
+        )
+
+
+def enqueue_storyboard(
+    sb_data: dict,
+    queue_dataset: str = "",
+    transport_dir: Path | None = None,
+    token: str | None = None,
+) -> dict:
+    """Validate and enqueue `sb_data` into either local transport_dir or Kaggle QUEUE_DATASET_REF."""
+    sb = StoryboardDoc.model_validate(sb_data)
+    ch_id = sb.chapter_id
+    sb_filename = f"{ch_id}_storyboard.json"
+    sb_bytes = json.dumps(sb_data, ensure_ascii=False, indent=2).encode("utf-8")
+
+    if transport_dir is not None:
+        q_dir = transport_dir / "queue"
+        q_dir.mkdir(parents=True, exist_ok=True)
+        q_file = q_dir / "queue.json"
+        q_data = json.loads(q_file.read_text(encoding="utf-8-sig")) if q_file.is_file() else {"schema_version": 1, "chapters": []}
+        chapters = [c for c in q_data.get("chapters", []) if c.get("chapter_id") != ch_id]
+        chapters.append({
+            "chapter_id": ch_id,
+            "chapter_number": sb.chapter_number,
+            "storyboard_file": sb_filename,
+            "enqueued_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        })
+        q_data["chapters"] = chapters
+        (q_dir / sb_filename).write_bytes(sb_bytes)
+        tmp_q = q_dir / "queue.json.tmp"
+        tmp_q.write_text(json.dumps(q_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        for _ in range(8):
+            try:
+                tmp_q.replace(q_file)
+                break
+            except PermissionError:
+                time.sleep(0.05)
+        else:
+            q_file.write_text(json.dumps(q_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {"status": "enqueued", "mode": "transport_dir", "chapter_id": ch_id, "queue_size": len(chapters)}
+
+    if not queue_dataset or "/" not in queue_dataset:
+        raise RuntimeError("Pass --transport-dir or --queue-dataset <owner>/<slug>")
+    tok = _resolve_kaggle_token(token)
+    owner, slug = queue_dataset.split("/", 1)
+    raw_q = _kaggle_download_file(owner, slug, "queue.json", tok)
+    q_data = json.loads(raw_q.decode("utf-8-sig")) if raw_q else {"schema_version": 1, "chapters": []}
+    file_map: dict[str, bytes] = {}
+    for item in q_data.get("chapters", []):
+        prev_id = item.get("chapter_id")
+        fname = item.get("storyboard_file", f"{prev_id}_storyboard.json")
+        if prev_id and prev_id != ch_id:
+            prev_raw = _kaggle_download_file(owner, slug, fname, tok)
+            if prev_raw:
+                file_map[fname] = prev_raw
+    chapters = [c for c in q_data.get("chapters", []) if c.get("chapter_id") != ch_id]
+    chapters.append({
+        "chapter_id": ch_id,
+        "chapter_number": sb.chapter_number,
+        "storyboard_file": sb_filename,
+        "enqueued_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    })
+    q_data["chapters"] = chapters
+    file_map["queue.json"] = json.dumps(q_data, ensure_ascii=False, indent=2).encode("utf-8")
+    file_map[sb_filename] = sb_bytes
+    _kaggle_push_dataset_files(owner, slug, file_map, tok, f"enqueue:{ch_id}")
+    return {"status": "enqueued", "mode": "kaggle_dataset", "dataset": queue_dataset, "chapter_id": ch_id, "queue_size": len(chapters)}
+
+
+def cmd_enqueue(args: argparse.Namespace) -> int:
+    if not args.storyboard.is_file():
+        print(f"ERROR: storyboard not found: {args.storyboard}", file=sys.stderr)
+        return 1
+    sb_data = json.loads(args.storyboard.read_text(encoding="utf-8-sig"))
+    res = enqueue_storyboard(sb_data, queue_dataset=args.queue_dataset, transport_dir=args.transport_dir, token=args.token)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def read_two_way_status(
+    status_dataset: str = "",
+    transport_dir: Path | None = None,
+    pull_dir: Path | None = None,
+    token: str | None = None,
+) -> dict:
+    """Read two-way status.json and optionally pull completed chapter voice/timeline artifacts."""
+    pulled: list[str] = []
+    if transport_dir is not None:
+        st_dir = transport_dir / "status"
+        st_file = st_dir / "status.json"
+        if not st_file.is_file():
+            return {"session_state": "unknown", "event": "not_ready", "chapters": {}, "pulled": []}
+        st_data = None
+        for _ in range(5):
+            try:
+                st_data = json.loads(st_file.read_text(encoding="utf-8-sig"))
+                break
+            except (PermissionError, json.JSONDecodeError):
+                time.sleep(0.05)
+        if st_data is None:
+            return {"session_state": "unknown", "event": "busy", "chapters": {}, "pulled": []}
+        if pull_dir is not None:
+            for ch_id, ch_info in st_data.get("chapters", {}).items():
+                if ch_info.get("state") == "completed":
+                    dst_ch = pull_dir / ch_id
+                    dst_ch.mkdir(parents=True, exist_ok=True)
+                    for src_key, dst_name in (("voice_file", "voice.wav"), ("timeline_file", "timeline.json"), ("report_file", "report.json")):
+                        fname = ch_info.get(src_key)
+                        if fname and (st_dir / fname).is_file():
+                            (dst_ch / dst_name).write_bytes((st_dir / fname).read_bytes())
+                    if (st_dir / "narrator_female.voice.gguf").is_file():
+                        (dst_ch / "narrator_female.voice.gguf").write_bytes((st_dir / "narrator_female.voice.gguf").read_bytes())
+                    pulled.append(ch_id)
+        return {**st_data, "pulled": pulled}
+
+    if not status_dataset or "/" not in status_dataset:
+        raise RuntimeError("Pass --transport-dir or --status-dataset <owner>/<slug>")
+    tok = _resolve_kaggle_token(token)
+    owner, slug = status_dataset.split("/", 1)
+    raw = _kaggle_download_file(owner, slug, "status.json", tok)
+    if not raw:
+        return {"session_state": "unknown", "event": "not_ready", "chapters": {}, "pulled": []}
+    st_data = json.loads(raw.decode("utf-8-sig"))
+    if pull_dir is not None:
+        voice_bytes = _kaggle_download_file(owner, slug, "narrator_female.voice.gguf", tok)
+        for ch_id, ch_info in st_data.get("chapters", {}).items():
+            if ch_info.get("state") == "completed":
+                dst_ch = pull_dir / ch_id
+                dst_ch.mkdir(parents=True, exist_ok=True)
+                for src_key, dst_name in (("voice_file", "voice.wav"), ("timeline_file", "timeline.json"), ("report_file", "report.json")):
+                    fname = ch_info.get(src_key)
+                    if fname:
+                        data = _kaggle_download_file(owner, slug, fname, tok)
+                        if data:
+                            (dst_ch / dst_name).write_bytes(data)
+                if voice_bytes:
+                    (dst_ch / "narrator_female.voice.gguf").write_bytes(voice_bytes)
+                pulled.append(ch_id)
+    return {**st_data, "pulled": pulled}
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    res = read_two_way_status(
+        status_dataset=args.status_dataset,
+        transport_dir=args.transport_dir,
+        pull_dir=args.pull_dir,
+        token=args.token,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_hold_test(args: argparse.Namespace) -> int:
+    """Run deterministic CPU-only two-way hold-mode handshake dry-run test."""
+    if not args.storyboard.is_file():
+        print(f"ERROR: storyboard not found: {args.storyboard}", file=sys.stderr)
+        return 1
+
+    import shutil
+
+    test_root = args.out_dir.resolve()
+    shutil.rmtree(test_root, ignore_errors=True)
+    transport_dir = test_root / "transport"
+    work_dir = test_root / "worker"
+    pull_dir = test_root / "pulled"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    ch1_sb = json.loads(args.storyboard.read_text(encoding="utf-8-sig"))
+    StoryboardDoc.model_validate(ch1_sb)
+    ch1_id = ch1_sb["chapter_id"]
+    (work_dir / "storyboard.json").write_text(json.dumps(ch1_sb, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Build valid Chapter 2 storyboard from first 2 beats of Chapter 1
+    ch2_sb = json.loads(json.dumps(ch1_sb))
+    ch2_sb["chapter_number"] = int(ch1_sb["chapter_number"]) + 1
+    ch2_sb["chapter_id"] = f"ch_{ch2_sb['chapter_number']:04d}"
+    ch2_sb["beats"] = ch1_sb["beats"][:2]
+    ch2_id = ch2_sb["chapter_id"]
+    StoryboardDoc.model_validate(ch2_sb)
+
+    env = dict(os.environ)
+    env["MANGA_DRY_SYNTH"] = "1"
+    env["MAX_BEATS"] = str(args.max_beats)
+    env["HOLD_IDLE_SECONDS"] = str(args.hold_seconds)
+    env["POLL_INTERVAL_SECONDS"] = str(args.poll_seconds)
+    env["MANGA_TRANSPORT_DIR"] = str(transport_dir)
+
+    proc = subprocess.Popen(
+        [sys.executable, str(DEFAULT_TEMPLATE)],
+        cwd=str(work_dir),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+    )
+
+    events_seen: list[str] = []
+    enqueued_ch2 = False
+    deadline = time.time() + max(60, args.hold_seconds * 4 + 30)
+    last_snapshot = None
+
+    while time.time() < deadline:
+        st = read_two_way_status(transport_dir=transport_dir)
+        sig = (st.get("event"), st.get("session_state"), st.get("chapters", {}).get(ch1_id, {}).get("state"), st.get("chapters", {}).get(ch2_id, {}).get("state"))
+        if sig != last_snapshot:
+            last_snapshot = sig
+            events_seen.append(f"{st.get('event')}|{st.get('session_state')}|{ch1_id}={sig[2]}|{ch2_id}={sig[3]}")
+        if not enqueued_ch2 and st.get("chapters", {}).get(ch1_id, {}).get("state") == "completed" and st.get("session_state") == "idle_hold":
+            read_two_way_status(transport_dir=transport_dir, pull_dir=pull_dir)
+            enqueue_storyboard(ch2_sb, transport_dir=transport_dir)
+            events_seen.append(f"agent_enqueued|{ch2_id}")
+            enqueued_ch2 = True
+        if st.get("session_state") == "exited" and proc.poll() is not None:
+            break
+        time.sleep(0.5)
+
+    stdout_txt, _ = proc.communicate(timeout=15)
+    if proc.returncode != 0:
+        print(stdout_txt, file=sys.stderr)
+        print(f"ERROR: hold-test worker exited with code {proc.returncode}", file=sys.stderr)
+        return proc.returncode
+
+    final_status = read_two_way_status(transport_dir=transport_dir, pull_dir=pull_dir)
+    if not enqueued_ch2:
+        print(stdout_txt, file=sys.stderr)
+        print("ERROR: never observed ch1 completed + idle_hold before exit", file=sys.stderr)
+        return 1
+    if final_status.get("session_state") != "exited":
+        print(f"ERROR: expected session_state='exited', got {final_status.get('session_state')}", file=sys.stderr)
+        return 1
+    if final_status.get("chapters", {}).get(ch2_id, {}).get("state") != "completed":
+        print(f"ERROR: expected {ch2_id} state='completed', got {final_status.get('chapters')}", file=sys.stderr)
+        return 1
+
+    # Verify both pulled timelines pass validate_stage.py --stage timeline
+    for cid in (ch1_id, ch2_id):
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "validate_stage.py"), "--stage", "timeline", "--file", str(pull_dir / cid / "timeline.json")],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        events_seen.append(res.stdout.strip())
+
+    print(
+        json.dumps(
+            {
+                "status": "hold_test_passed",
+                "events_seen": events_seen,
+                "exit_reason": final_status.get("exit_reason"),
+                "pulled_chapters": final_status.get("pulled"),
+                "chapters": final_status.get("chapters"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="prepare_kaggle_voice_job.py",
@@ -299,6 +624,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Kaggle dataset refs to attach (default: oceanhave/jumbo-speechcpp-cuda75).",
     )
+    pkg.add_argument("--hold-seconds", type=int, default=None, help="Optional default HOLD_IDLE_SECONDS (e.g. 300 for 5-min hold).")
+    pkg.add_argument("--poll-seconds", type=int, default=None, help="Optional default POLL_INTERVAL_SECONDS (default: 30).")
+    pkg.add_argument("--queue-dataset", default="", help="Optional default QUEUE_DATASET_REF (<owner>/<slug>).")
+    pkg.add_argument("--status-dataset", default="", help="Optional default STATUS_DATASET_REF (<owner>/<slug>).")
     pkg.set_defaults(func=cmd_package)
 
     ver = sub.add_parser("verify", help="Verify downloaded Kaggle Phase 5A outputs and run validate_stage.py --stage timeline.")
@@ -317,6 +646,28 @@ def build_parser() -> argparse.ArgumentParser:
     psh.add_argument("--token", default=None, help="Optional Kaggle Bearer API token (defaults to KAGGLE_API_TOKEN env).")
     psh.add_argument("--cancel-existing", action="store_true", help="Explicitly delete/cancel active kernel before pushing.")
     psh.set_defaults(func=cmd_push)
+
+    enq = sub.add_parser("enqueue", help="Push next chapter storyboard.json into QUEUE_DATASET_REF (or --transport-dir) for hold mode.")
+    enq.add_argument("--storyboard", required=True, type=Path, help="Path to validated chapter storyboard.json.")
+    enq.add_argument("--queue-dataset", default="", help="Kaggle queue dataset (<owner>/<slug>).")
+    enq.add_argument("--transport-dir", type=Path, default=None, help="Local transport directory for dry-run tests.")
+    enq.add_argument("--token", default=None, help="Optional Kaggle Bearer API token.")
+    enq.set_defaults(func=cmd_enqueue)
+
+    sts = sub.add_parser("status", help="Read two-way status.json from STATUS_DATASET_REF (or --transport-dir) and optionally pull completed chapters.")
+    sts.add_argument("--status-dataset", default="", help="Kaggle status dataset (<owner>/<slug>).")
+    sts.add_argument("--transport-dir", type=Path, default=None, help="Local transport directory for dry-run tests.")
+    sts.add_argument("--pull-dir", type=Path, default=None, help="Optional local folder to download completed chapter voice.wav + timeline.json.")
+    sts.add_argument("--token", default=None, help="Optional Kaggle Bearer API token.")
+    sts.set_defaults(func=cmd_status)
+
+    ht = sub.add_parser("hold-test", help="Run fast CPU-only dry-run verifying two-way Ch1 -> enqueue Ch2 -> picked_up -> completed -> idle_hold -> exited.")
+    ht.add_argument("--storyboard", required=True, type=Path, help="Seed storyboard.json to simulate Ch1 & Ch2.")
+    ht.add_argument("--out-dir", type=Path, default=Path("./tmp/hold_test_run"), help="Workspace for dry-run artifacts.")
+    ht.add_argument("--hold-seconds", type=int, default=15, help="Hold idle timeout seconds for test (default: 15).")
+    ht.add_argument("--poll-seconds", type=int, default=3, help="Queue poll interval seconds for test (default: 3).")
+    ht.add_argument("--max-beats", type=int, default=2, help="Beats per chapter in dry-run (default: 2).")
+    ht.set_defaults(func=cmd_hold_test)
 
     return parser
 
