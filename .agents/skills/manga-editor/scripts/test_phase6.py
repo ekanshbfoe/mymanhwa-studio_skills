@@ -233,7 +233,7 @@ def _test_compact_hook(tmp: Path) -> None:
     hook = SCRIPT_DIR / "compact_nudge_hook.py"
     res = subprocess.run(
         [sys.executable, str(hook)],
-        input=json.dumps({"conversationId": "phase6_test_conv", "workspacePaths": [str(tmp)]}),
+        input=json.dumps({"conversationId": f"phase6_test_conv_{tmp.name}", "workspacePaths": [str(tmp)]}),
         capture_output=True,
         text=True,
         check=True,
