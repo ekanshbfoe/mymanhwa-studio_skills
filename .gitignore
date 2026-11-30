@@ -6,6 +6,7 @@
 
 # Panels, frames & rendered images
 *.png
+!.agents/skills/manga-editor/resources/assets/*.png
 *.jpg
 *.jpeg
 *.webp

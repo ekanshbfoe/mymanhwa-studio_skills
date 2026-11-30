@@ -797,6 +797,31 @@ def _init_worker(ctx: dict) -> None:
     _W_CTX = ctx
 
 
+def _load_watermark(job_dir: Path) -> Image.Image | None:
+    """Locate bundled transparent top-right 'え' watermark PNG (zero system font dependency)."""
+    candidates = [
+        job_dir / "assets" / "watermark_e.png",
+        Path(__file__).resolve().parents[1] / "assets" / "watermark_e.png",
+    ]
+    if os.path.isdir("/kaggle/input"):
+        candidates.extend(Path(p) for p in sorted(glob.glob("/kaggle/input/**/watermark_e.png", recursive=True)))
+    for cand in candidates:
+        if cand.is_file():
+            return Image.open(cand).convert("RGBA")
+    return None
+
+
+def _apply_top_right_watermark(frame_rgb: Image.Image, wm: Image.Image | None) -> Image.Image:
+    """Composite crisp translucent 'え' watermark in top-right dark margin (clear of centered art)."""
+    if wm is None:
+        return frame_rgb
+    rgba = frame_rgb.convert("RGBA")
+    x = max(0, CANVAS_W - wm.width - 36)
+    y = 26
+    rgba.alpha_composite(wm, (x, y))
+    return rgba.convert("RGB")
+
+
 def _render_beat_range_worker(task: tuple[int, int, str]) -> str:
     """Render contiguous beat indices [start_idx, end_idx) directly into a sub-chunk lossless/x264 MP4."""
     start_idx, end_idx, out_mp4 = task
@@ -808,6 +833,7 @@ def _render_beat_range_worker(task: tuple[int, int, str]) -> str:
     ffmpeg = _W_CTX["ffmpeg"]
     total_beats = len(storyboard["beats"])
     total_frames = _W_CTX["total_frames"]
+    watermark = _load_watermark(job_dir)
 
     proc = subprocess.Popen(
         [
@@ -858,6 +884,7 @@ def _render_beat_range_worker(task: tuple[int, int, str]) -> str:
                 out_img = _blend_transition(prev_tail_img, cur_img, trans_name, (f_local + 1) / trans_frames)
             else:
                 out_img = cur_img
+            out_img = _apply_top_right_watermark(out_img, watermark)
             proc.stdin.write(out_img.tobytes())
             last_img = cur_img
 

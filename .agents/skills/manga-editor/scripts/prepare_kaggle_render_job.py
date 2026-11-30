@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Package a chapter's assets for Phase 5B Kaggle CPU FFmpeg render and verify final.mp4."""
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ REPO_ROOT = SKILL_DIR.parent.parent.parent
 DEFAULT_TEMPLATE = SKILL_DIR / "resources" / "kaggle_templates" / "phase5b_render_cpu.py"
 DEFAULT_CATALOG = SKILL_DIR / "resources" / "audio-catalog.json"
 DEFAULT_ASSETS = REPO_ROOT / "shared_assets"
+WATERMARK_ASSET = Path(__file__).resolve().parents[1] / "resources" / "assets" / "watermark_e.png"
 
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -136,6 +138,8 @@ def cmd_package(args: argparse.Namespace) -> int:
             tar.add(src_path, arcname=rel.replace("\\", "/"))
         for rel, src_path in sorted(audio_files.items()):
             tar.add(src_path, arcname=rel.replace("\\", "/"))
+        if WATERMARK_ASSET.is_file():
+            tar.add(WATERMARK_ASSET, arcname="assets/watermark_e.png")
 
     ds_ref = f"{args.kaggle_user}/{args.dataset_slug}" if args.kaggle_user else args.dataset_slug
     (ds_dir / "dataset-metadata.json").write_text(

@@ -826,6 +826,39 @@ async def ensure_female_voice(runner: Drama3Runner, asr, tmp_dir: Path) -> Path:
     return dest
 
 
+OUTRO_SIGNOFF_TEXT = "I am your dost aur host, signing off."
+
+
+async def ensure_outro_signoff_wav(runner: Drama3Runner | None, voice_path: Path | None, tmp_dir: Path) -> Path:
+    """Synthesize reusable female narrator outro sign-off WAV once if missing."""
+    dest = WORK_DIR / "outro_signoff.wav"
+    existing = sorted(glob.glob("/kaggle/input/**/outro_signoff.wav", recursive=True))
+    if existing:
+        shutil.copy2(existing[0], dest)
+        log_step("outro_wav_loaded", source=existing[0])
+        return dest
+    if dest.is_file():
+        return dest
+
+    if DRY_SYNTH or runner is None or voice_path is None:
+        rate = 24000
+        t = np.linspace(0.0, 2.6, int(rate * 2.6), endpoint=False, dtype=np.float32)
+        pcm = (0.12 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.float32)
+        write_pcm(dest, pcm, rate)
+        log_step("outro_wav_created", path=str(dest), dry_synth=True)
+        return dest
+
+    raw = tmp_dir / "outro_raw.wav"
+    prompt = f"[warm, calm] {OUTRO_SIGNOFF_TEXT}"
+    await runner.speak(prompt, str(raw), voice=str(voice_path), seed=BASE_SEED)
+    pcm, rate = read_pcm(raw)
+    trimmed, _, _ = trim_silence(pcm, rate)
+    paced = apply_tempo(trimmed, rate)
+    write_pcm(dest, paced, rate)
+    log_step("outro_wav_created", path=str(dest), duration_s=round(len(paced) / rate, 3))
+    return dest
+
+
 def beat_spoken_prompt(beat: dict) -> tuple[str, str]:
     """Return (directed_text_with_single_cue, plain_fallback_text)."""
     raw = beat["narration"].strip()
@@ -1429,6 +1462,7 @@ async def run_pipeline() -> None:
         log_step("drama3_ready", quant=DEFAULT_QUANT, model_source=runner.model_source, sample_rate=runner.sample_rate)
         voice_path = await ensure_female_voice(runner, asr, tmp_dir)
 
+    await ensure_outro_signoff_wav(runner, voice_path, tmp_dir)
     rendered_chapters: set[str] = set()
     await process_chapter(storyboard, catalog, runner, asr, voice_path, tmp_dir, exchange, mirror_root=True)
     rendered_chapters.add(storyboard["chapter_id"])
