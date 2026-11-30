@@ -22,7 +22,7 @@ Turn raw manga/manhwa chapter PDFs across any genre (action, fantasy, romcom, sl
 ## Prerequisites
 
 - **Runtime:** Python `3.10+`, `ffmpeg` & `ffprobe` on `PATH`, Pillow, NumPy, Pydantic v2, PyMuPDF (`fitz`).
-- **Cloud Audio/Render (when executing Steps 4–5):** Active Kaggle account + Kaggle MCP (`NvidiaTeslaT4` for Drama 3 female voiceover; CPU kernels for 1080p FFmpeg render) and `shared_assets/` BGM/SFX library.
+- **Cloud Audio/Render (when executing Steps 4–5):** Active Kaggle account + Kaggle MCP (`NvidiaTeslaT4` for Drama 3 female voiceover; CPU kernels for 1080p FFmpeg render) and `shared_assets/` BGM/SFX library. Helper scripts auto-resolve Kaggle tokens in order: `--token` -> `KAGGLE_API_TOKEN` -> `~/.kaggle/access_token` -> Antigravity `mcp_config.json` (`Bearer KGAT_...`).
 - **Optional Typesetting:** Chrome/Chromium/Edge on host (`CHROME_BIN` override supported); falls back automatically to Pillow when absent.
 
 ## Reference Blueprints (Load On Demand)
@@ -140,3 +140,4 @@ Zero AI image generation — real manhwa art composited with Chromium (`CHROME_B
 | `ffmpeg` not found on `PATH` | Missing local FFmpeg binary | Install FFmpeg or `pip install imageio-ffmpeg` |
 | Hinglish validation fails | Romanized Hindi or `< 50%` Devanagari | Rewrite Hindi verbs/grammar in Devanagari; keep only loanwords in Latin |
 | `bump-episode` slow or Chromium missing | Offline container without Chrome | Automatic Pillow fallback engages; pass `--no-chromium` for instant `<0.3s` badge swaps |
+| `Kaggle API token missing` | Env / `~/.kaggle/access_token` unset | Helpers automatically check Antigravity `mcp_config.json` (`Bearer KGAT_...`); otherwise save token to `~/.kaggle/access_token` or set `KAGGLE_API_TOKEN` |

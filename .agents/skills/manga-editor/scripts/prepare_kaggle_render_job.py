@@ -26,7 +26,13 @@ WATERMARK_ASSET = Path(__file__).resolve().parents[1] / "resources" / "assets" /
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from prepare_kaggle_voice_job import resolve_kaggle_token  # noqa: E402
 from schemas import PanelsManifest, StoryboardDoc, TimelineDoc  # noqa: E402
+
+
+def _resolve_kaggle_token(cli_token: str | None = None) -> str:
+    """Resolve Kaggle Bearer token via --token > KAGGLE_API_TOKEN > ~/.kaggle/access_token > mcp_config.json."""
+    return resolve_kaggle_token(cli_token)
 
 
 def _add_bytes(tar: tarfile.TarFile, arcname: str, data: bytes) -> None:
@@ -299,6 +305,7 @@ def build_parser() -> argparse.ArgumentParser:
     pkg.add_argument("--kernel-prefix", default="manga-editor-render")
     pkg.add_argument("--num-chunks", type=int, default=5)
     pkg.add_argument("--stamp", default="", help="Optional explicit job STAMP override")
+    pkg.add_argument("--token", default=None, help="Optional Kaggle API token (auto-resolves from env, ~/.kaggle/access_token, or mcp_config.json).")
     pkg.set_defaults(func=cmd_package)
 
     ver = sub.add_parser("verify", help="Verify final.mp4 resolution, fps, duration vs timeline.json, and LUFS loudness.")

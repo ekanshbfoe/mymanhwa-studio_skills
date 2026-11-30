@@ -27,15 +27,86 @@ def normalize_session_status(raw: dict | None) -> str:
     return str(raw["status"])
 
 
-def _resolve_kaggle_token(cli_token: str | None = None) -> str:
-    if cli_token:
+def _default_mcp_config_paths() -> list[Path]:
+    """Return standard Antigravity mcp_config.json locations across platforms."""
+    paths: list[Path] = []
+    env_cfg = os.environ.get("ANTIGRAVITY_MCP_CONFIG", "").strip()
+    if env_cfg:
+        paths.append(Path(env_cfg))
+    paths.extend([
+        Path.home() / ".gemini" / "antigravity" / "mcp_config.json",
+        Path.home() / ".gemini" / "mcp_config.json",
+    ])
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        paths.append(Path(appdata) / "Antigravity" / "User" / "mcp.json")
+    return paths
+
+
+def _extract_token_from_mcp_config(cfg_path: Path) -> str | None:
+    """Safely extract Kaggle Bearer KGAT_... token from an Antigravity mcp_config.json."""
+    if not cfg_path.is_file():
+        return None
+    try:
+        raw = cfg_path.read_text(encoding="utf-8-sig").strip()
+        if not raw:
+            return None
+        data = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    for container_key in ("mcpServers", "servers"):
+        servers = data.get(container_key)
+        if not isinstance(servers, dict):
+            continue
+        # Check explicit 'kaggle' server entries first, then any entry carrying a KGAT_ Bearer header
+        ordered = sorted(servers.items(), key=lambda kv: (0 if "kaggle" in kv[0].lower() else 1))
+        for srv_name, srv_cfg in ordered:
+            if not isinstance(srv_cfg, dict):
+                continue
+            hdrs = srv_cfg.get("headers")
+            if not isinstance(hdrs, dict):
+                continue
+            for hk, hv in hdrs.items():
+                if hk.lower() != "authorization" or not isinstance(hv, str):
+                    continue
+                val = hv.strip()
+                if val.lower().startswith("bearer "):
+                    tok = val[7:].strip()
+                    if tok and ("kaggle" in srv_name.lower() or tok.startswith("KGAT_")):
+                        return tok
+    return None
+
+
+def resolve_kaggle_token(
+    cli_token: str | None = None,
+    access_token_path: Path | None = None,
+    mcp_config_paths: list[Path] | None = None,
+) -> str:
+    """Resolve Kaggle token: --token > KAGGLE_API_TOKEN > ~/.kaggle/access_token > mcp_config.json."""
+    if cli_token and cli_token.strip():
         return cli_token.strip()
-    if os.environ.get("KAGGLE_API_TOKEN"):
-        return os.environ["KAGGLE_API_TOKEN"].strip()
-    tok_file = Path.home() / ".kaggle" / "access_token"
+    env_tok = os.environ.get("KAGGLE_API_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    tok_file = access_token_path or (Path.home() / ".kaggle" / "access_token")
     if tok_file.is_file():
-        return tok_file.read_text(encoding="utf-8").strip()
-    raise RuntimeError("Kaggle API token missing; pass --token or set KAGGLE_API_TOKEN")
+        file_tok = tok_file.read_text(encoding="utf-8-sig").strip()
+        if file_tok:
+            return file_tok
+    for cfg_path in (mcp_config_paths if mcp_config_paths is not None else _default_mcp_config_paths()):
+        mcp_tok = _extract_token_from_mcp_config(cfg_path)
+        if mcp_tok:
+            return mcp_tok
+    raise RuntimeError(
+        "Kaggle API token missing; pass --token, set KAGGLE_API_TOKEN, "
+        "create ~/.kaggle/access_token, or configure Kaggle MCP Bearer auth in mcp_config.json."
+    )
+
+
+_resolve_kaggle_token = resolve_kaggle_token
 
 
 def _kaggle_post(service: str, method: str, body: dict, token: str) -> dict:

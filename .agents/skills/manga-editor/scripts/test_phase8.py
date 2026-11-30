@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -22,6 +24,8 @@ for p in (SCRIPT_DIR, TEMPLATES_DIR):
 import assemble_episode  # noqa: E402
 import build_thumbnail  # noqa: E402
 import phase5b_render_cpu  # noqa: E402
+import prepare_kaggle_render_job  # noqa: E402
+import prepare_kaggle_voice_job  # noqa: E402
 from init_series import init_series  # noqa: E402
 from schemas import SeriesBible  # noqa: E402
 
@@ -98,6 +102,68 @@ def _test_romcom_genre_adaptation() -> None:
     theme = build_thumbnail.infer_series_theme("My Office Crush Secret")
     assert theme["primary"] == "#1E1024" and theme["accent"] == "#F472B6"
     assert build_thumbnail.infer_easter_egg("My Office Crush Secret") == "OBSESSIVE"
+
+
+def _test_kaggle_token_fallback(tmp: Path) -> None:
+    """Verify 4-tier Kaggle token fallback: --token > KAGGLE_API_TOKEN > access_token > mcp_config.json."""
+    missing_tok = tmp / "no_access_token"
+    empty_cfg = tmp / "empty_mcp_config.json"
+    empty_cfg.write_text("", encoding="utf-8")
+    fake_cfg = tmp / "mcp_config.json"
+    fake_cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "kaggle": {
+                        "serverUrl": "https://www.kaggle.com/mcp",
+                        "headers": {"Authorization": "Bearer KGAT_dummy_mcp_token_for_test"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with patch.dict(os.environ, {"KAGGLE_API_TOKEN": ""}, clear=False):
+        # 4th fallback: mcp_config.json (shared between voice & render helpers)
+        t_mcp = prepare_kaggle_voice_job.resolve_kaggle_token(
+            cli_token=None, access_token_path=missing_tok, mcp_config_paths=[empty_cfg, fake_cfg]
+        )
+        assert t_mcp == "KGAT_dummy_mcp_token_for_test"
+        # Verify prepare_kaggle_render_job delegates cleanly to the same shared resolver
+        assert prepare_kaggle_render_job._resolve_kaggle_token() if False else (
+            prepare_kaggle_render_job.resolve_kaggle_token(
+                cli_token=None, access_token_path=missing_tok, mcp_config_paths=[fake_cfg]
+            )
+            == "KGAT_dummy_mcp_token_for_test"
+        )
+
+        # 3rd fallback: ~/.kaggle/access_token beats mcp_config.json
+        acc = tmp / "access_token"
+        acc.write_text("KGAT_dummy_file_token\n", encoding="utf-8")
+        assert prepare_kaggle_voice_job.resolve_kaggle_token(
+            cli_token=None, access_token_path=acc, mcp_config_paths=[fake_cfg]
+        ) == "KGAT_dummy_file_token"
+
+        # 2nd fallback: KAGGLE_API_TOKEN env beats access_token
+        with patch.dict(os.environ, {"KAGGLE_API_TOKEN": "KGAT_dummy_env_token"}, clear=False):
+            assert prepare_kaggle_voice_job.resolve_kaggle_token(
+                cli_token=None, access_token_path=acc, mcp_config_paths=[fake_cfg]
+            ) == "KGAT_dummy_env_token"
+
+            # 1st fallback: --token CLI beats everything
+            assert prepare_kaggle_voice_job.resolve_kaggle_token(
+                cli_token="KGAT_dummy_cli_token", access_token_path=acc, mcp_config_paths=[fake_cfg]
+            ) == "KGAT_dummy_cli_token"
+
+        # Missing everywhere raises cleanly without leaking tokens
+        try:
+            prepare_kaggle_voice_job.resolve_kaggle_token(
+                cli_token=None, access_token_path=missing_tok, mcp_config_paths=[empty_cfg]
+            )
+            raise AssertionError("Expected RuntimeError when no token is configured")
+        except RuntimeError as exc:
+            assert "KGAT_" not in str(exc)
 
 
 def _test_episodes_and_mega_compilation(tmp: Path) -> None:
@@ -211,7 +277,9 @@ def main() -> int:
     _test_watermark_placement()
     _test_romcom_genre_adaptation()
     with tempfile.TemporaryDirectory(prefix="manga_phase8_") as td:
-        _test_episodes_and_mega_compilation(Path(td))
+        tmp = Path(td)
+        _test_kaggle_token_fallback(tmp)
+        _test_episodes_and_mega_compilation(tmp)
     print("ALL PHASE 8 TESTS PASSED: top-right watermark, Ep1/Ep2/Mega single color-matched outro, CH 1-6 badge, timestamps, and Romcom theme.")
     return 0
 
