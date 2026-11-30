@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Pack cropped panels into numbered JPEG contact sheets for curation (4x4) or story reading (3x2)."""
 
 from __future__ import annotations

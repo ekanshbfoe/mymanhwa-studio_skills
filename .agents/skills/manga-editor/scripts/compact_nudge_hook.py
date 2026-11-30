@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Non-blocking Antigravity PreInvocation hook reminding the user to /compact every 2-3 chapters."""
 
 from __future__ import annotations

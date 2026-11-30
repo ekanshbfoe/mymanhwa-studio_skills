@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Apply contact-sheet curation drops, transfer gutter text to surviving panels, renumber, and validate."""
 
 from __future__ import annotations

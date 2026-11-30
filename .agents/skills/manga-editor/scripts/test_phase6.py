@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Phase 6 unit & integration tests: multi-series memory isolation, qa_video.py, and compact hook."""
 
 from __future__ import annotations

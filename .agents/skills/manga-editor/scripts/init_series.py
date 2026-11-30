@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Initialize a 3-tier series memory directory under series/<slug>/."""
 
 from __future__ import annotations

@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Apply a validated MemoryDelta to a series' 3-tier memory ledger."""
 
 from __future__ import annotations

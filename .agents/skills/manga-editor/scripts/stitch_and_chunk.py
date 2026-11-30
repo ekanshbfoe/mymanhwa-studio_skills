@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Drop promo pages, stitch/slice chapter pages into chunks, and generate 720px vision previews."""
 
 from __future__ import annotations

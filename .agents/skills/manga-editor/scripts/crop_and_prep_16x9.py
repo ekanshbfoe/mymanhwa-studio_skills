@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Crop detected panels with seam-aware overlap union, preserve gutter texts, output raw panels, and validate."""
 
 from __future__ import annotations

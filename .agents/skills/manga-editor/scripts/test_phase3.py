@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Automated smoke tests for Phase 3/3.6 PDF extraction, seam union, gutter text, contact sheets, and curation."""
 
 from __future__ import annotations

@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Validate a pipeline stage JSON file against its Pydantic schema."""
 
 from __future__ import annotations

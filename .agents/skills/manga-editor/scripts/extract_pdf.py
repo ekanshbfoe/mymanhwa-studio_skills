@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Unpack a chapter PDF into ordered PNG pages and compact JPEG preview thumbnails."""
 
 from __future__ import annotations

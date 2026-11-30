@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Automated smoke tests for Phase 2 schemas, CLI validators, and 3-tier memory engine."""
 
 from __future__ import annotations

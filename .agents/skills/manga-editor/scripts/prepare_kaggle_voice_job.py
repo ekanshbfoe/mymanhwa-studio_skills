@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Package a chapter's storyboard.json for Phase 5A Kaggle Dual T4 voiceover and verify outputs."""
 
 from __future__ import annotations

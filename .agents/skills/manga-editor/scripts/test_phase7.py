@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Phase 7 unit & integration tests: 3-tier art fetcher fallback, build-master, <1s bump-episode, 168px feed test, 1280x720 < 2 MB gate, and series_bible persistence."""
 
 from __future__ import annotations

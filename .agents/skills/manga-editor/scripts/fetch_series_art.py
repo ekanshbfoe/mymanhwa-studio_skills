@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """3-Tier Series Artwork Fetcher for Phase 7 Master Thumbnails (Zero AI image generation).
 
 Tier 0 (Override): Manual asset at <series_dir>/thumbnail_master/assets/right_peak.{png,jpg,jpeg,webp}

@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Phase 6 QA Gate: Verify rendered 1080p MP4, extract sample frames, and check 3-tier memory."""
 
 from __future__ import annotations
