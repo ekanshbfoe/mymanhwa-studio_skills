@@ -1,162 +1,142 @@
 ---
 name: manga-editor
 description: >-
-  End-to-end production pipeline for turning manga and manhwa chapter PDFs into 16:9 Hindi/Hinglish
-  YouTube explainer videos with persistent 100-chapter series memory. Use this skill whenever the user
-  wants to process a manga/manhwa chapter PDF, extract and curate panels, initialize or update a
-  series bible/story memory, write Hinglish Drama 3 narration and camera storyboards, or prepare
-  episode audio and FFmpeg renders—even if they just drop a chapter PDF and ask to edit or recap it.
+  Use when turning manga or manhwa chapter PDFs into 16:9 Hinglish YouTube episodes or compilations
+  with persistent series memory and thumbnails. Do NOT use for live-action video or AI image generation.
+metadata:
+  author: Manhwa Studio
+  tags:
+    - manga
+    - manhwa
+    - youtube
+    - ffmpeg
+    - tts
 ---
 
 # Manga & Manhwa Video Editor
 
-Turns raw manga/manhwa chapter PDFs into 16:9 Hinglish explainer videos modeled on clean blurred-backdrop storytelling (`Queen Manga` / `Recap Sage` visual polish + `UI Sky` human commentary wit), backed by a strict 3-tier memory ledger.
+## Purpose
 
-## Reference Blueprints & Schemas (Load On Demand)
+Turn raw manga/manhwa chapter PDFs across any genre (action, fantasy, romcom, slice-of-life, thriller) into clean 16:9 Hinglish YouTube chapters (`chapter_clean.mp4` with a top-right `え` watermark), multi-chapter episodes, or mega-compilations with a single dynamic color-matched Subscribe outro, persistent 100-chapter series memory, and zero-AI-generation thumbnails.
 
-Read these before writing storyboards, prompts, or audio/video specs:
-- [visual-style-guide.md](resources/visual-style-guide.md) — 16:9 canvas (`1920x1080`, `30 fps`), camera presets, `IMPACT_CAPS`, transitions, ambient layers, and Recap Sage panel/text inclusion rules.
-- [narration-rules.md](resources/narration-rules.md) — Devanagari + Latin Mixed Hinglish rules (zero Romanized Hindi), cold-open hook format, word density, and Drama 3 `[emotion, tone, pace]` cues.
-- [audio-sfx-guide.md](resources/audio-sfx-guide.md) & [audio-catalog.json](resources/audio-catalog.json) — Real WAV/MP3 filenames, LUFS targets, `sidechaincompress` BGM ducking, and `lead_s` SFX pre-roll timings.
+## Prerequisites
 
-All scripts live in `scripts/`. Call any script with `--help` first when checking CLI flags; treat them as deterministic black boxes.
+- **Runtime:** Python `3.10+`, `ffmpeg` & `ffprobe` on `PATH`, Pillow, NumPy, Pydantic v2, PyMuPDF (`fitz`).
+- **Cloud Audio/Render (when executing Steps 4–5):** Active Kaggle account + Kaggle MCP (`NvidiaTeslaT4` for Drama 3 female voiceover; CPU kernels for 1080p FFmpeg render) and `shared_assets/` BGM/SFX library.
+- **Optional Typesetting:** Chrome/Chromium/Edge on host (`CHROME_BIN` override supported); falls back automatically to Pillow when absent.
 
----
+## Reference Blueprints (Load On Demand)
 
-## Step 0: Initialize or Resume Series
+- [visual-style-guide.md](resources/visual-style-guide.md) — 16:9 canvas (`1920x1080`, `30 fps`), upright blurred-backdrop style, camera presets, `IMPACT_CAPS`, transitions, ambient layers.
+- [narration-rules.md](resources/narration-rules.md) — Casual urban Hinglish (Devanagari + English Latin, zero Shuddh/Romanized Hindi), female narrator, Drama 3 `[emotion, tone, pace]` cues.
+- [audio-sfx-guide.md](resources/audio-sfx-guide.md) & [audio-catalog.json](resources/audio-catalog.json) — Real BGM/SFX filenames, `-15 LUFS` mastering, `sidechaincompress` ducking, `lead_s` pre-roll.
+- [youtube-packaging-guide.md](resources/youtube-packaging-guide.md) & [thumbnail-design-guide.md](resources/thumbnail-design-guide.md) — Browse-first CTR packaging, 168px mobile feed test, `1280x720 < 2 MB` gate.
 
-For a **new series**, scaffold its 3-tier memory directory under `series/<slug>/`:
-```bash
-python .agents/skills/manga-editor/scripts/init_series.py --slug <series_slug> --title "<Series Title>"
-```
-For an **existing series**, verify `series/<slug>/series_bible.json`, `story_memory.md`, and `chapter_index.json` exist before running a new chapter.
+## Available Scripts
 
----
+Invoke scripts deterministically (`run_script` / `python .agents/skills/manga-editor/scripts/<script>.py --help`):
 
-## Step 1: PDF Unpack & Promo Filter (`extract_pdf.py` + `@panel-cutter`)
-
-1. Unpack the chapter PDF into `pages/page_XXXX.png` and compact `<=600 px` thumbnails (`pages/thumbs/page_XXXX.jpg`):
-   ```bash
-   python .agents/skills/manga-editor/scripts/extract_pdf.py --pdf "<input.pdf>" --out-dir "<chapter_work_dir>"
-   ```
-2. Spawn disposable `@panel-cutter` subagents (6–8 thumbnails per call) in **Promo Filter Mode** on `pages/thumbs/*.jpg` to identify scanlation credits, Discord/Patreon banners, ads, and blank spacers (`{"dropped_pages": [...], "reasons": {...}}`).
-
----
-
-## Step 2: Stitch, Detect, Seam-Union & Curate Raw Panels
-
-1. Stitch kept pages (healing panels cut across PDF page breaks in `manhwa` mode, `4800 px` height / `1200 px` overlap) and build `720 px` detection previews (`chunks_preview/`):
-   ```bash
-   python .agents/skills/manga-editor/scripts/stitch_and_chunk.py --work-dir "<chapter_work_dir>" --mode manhwa --dropped-pages "<1,14>"
-   ```
-   *(Pass `--mode manga` for page-based right-to-left manga.)*
-2. Fan out parallel `@panel-cutter` subagents (2–4 `chunks_preview/chunk_*.jpg` per subagent) in **Panel Detection Mode**. Each chunk returns BOTH:
-   - `panels`: visual artwork + styled HUD/ornate title boxes (skipping standalone plain gutter text boxes).
-   - `gutter_texts`: `[{"y_center": int, "text": "..."}]` verbatim text of every skipped gutter box.
-   Merge all chunk outputs into `<chapter_work_dir>/detections.json`.
-3. Run seam-aware overlap union, gutter-text deduplication/attachment, and **raw** panel cropping (`panels/p_NNNN.png` — never bake static 16:9 backdrops in Step 2):
-   ```bash
-   python .agents/skills/manga-editor/scripts/crop_and_prep_16x9.py --work-dir "<chapter_work_dir>" --detections "<chapter_work_dir>/detections.json" --chapter-number <N> --series-slug "<slug>"
-   ```
-4. Build 4×4 curation contact sheets and curate via `@panel-cutter` **Contact-Sheet Curate Mode** (2–3 sheets per subagent):
-   ```bash
-   python .agents/skills/manga-editor/scripts/build_contact_sheets.py --work-dir "<chapter_work_dir>" --preset curate
-   ```
-5. Save curation JSON (`{"drops": [...]}`) and apply it so any dropped panel's `gutter_text` transfers cleanly to the surviving neighbor before renumbering `panels/p_0001..p_NNNN.png` and validating:
-   ```bash
-   python .agents/skills/manga-editor/scripts/apply_curation.py --work-dir "<chapter_work_dir>" --curation "<chapter_work_dir>/curation.json"
-   ```
+| Script | Purpose | Arguments |
+| --- | --- | --- |
+| `init_series.py` | Scaffold `series/<slug>/` 3-tier memory | `--slug --title [--series-root]` |
+| `extract_pdf.py` | Unpack chapter PDF + <=600px thumbs | `--pdf --out-dir` |
+| `stitch_and_chunk.py` | Drop promo pages, stitch & slice previews | `--work-dir --mode --dropped-pages` |
+| `crop_and_prep_16x9.py` | Seam-aware union & raw panel crops | `--work-dir --detections --chapter-number --series-slug` |
+| `build_contact_sheets.py` | Build 4x4 curate / 3x2 story sheets | `--work-dir --preset [curate\|story]` |
+| `apply_curation.py` | Transfer gutter text & renumber panels | `--work-dir --curation` |
+| `validate_stage.py` | Validate JSON stages against Pydantic schemas | `--stage --file` |
+| `apply_memory_delta.py` | Update `series_bible.json` & 3-tier memory | `--series --delta` |
+| `prepare_kaggle_voice_job.py` | Package/guard/enqueue/verify Phase 5A TTS | `[package\|guard\|push\|enqueue\|status\|verify]` |
+| `prepare_kaggle_render_job.py` | Package 5-chunk CPU render + verify MP4 | `[package\|verify]` |
+| `assemble_episode.py` | Lossless merge + single color-matched outro + timestamps | `--series-dir --range --out [--episode] [--badge]` |
+| `qa_video.py` | Check 1080p, sync, LUFS, 6 frames & memory gate | `--video --timeline --series-dir --out-dir` |
+| `fetch_series_art.py` | 3-tier peak art lookup (AniList/web/local) | `--title --out-dir [--series-dir] [--panels-dir]` |
+| `build_thumbnail.py` | Lock master thumbnail & `<1s` `#N`/badge bump | `[build-master\|bump-episode\|gate\|feed]` |
 
 ---
 
-## Step 3: Story, Storyboard & 3-Tier Memory (Main Chat ONLY — No Subagents!)
+## Instructions
 
-Run this step **directly in the main conversation** so long-horizon story voice, pacing, and character continuity stay coherent across the whole chapter:
+### Step 0: Initialize or Resume Series
 
-1. **Generate 3×2 compressed story reading sheets** (`~1600 px` wide, `q=70`, ~40× lighter than raw PNGs):
+New series: `python .agents/skills/manga-editor/scripts/init_series.py --slug <slug> --title "<Series Title>"`. Existing series: confirm `series/<slug>/series_bible.json`, `story_memory.md`, and `chapter_index.json` exist.
+
+### Step 1: PDF Unpack & Promo Filter (`extract_pdf.py` + `@panel-cutter`)
+
+1. Run `python .agents/skills/manga-editor/scripts/extract_pdf.py --pdf "<input.pdf>" --out-dir "<work_dir>"`.
+2. Spawn `@panel-cutter` subagents (6–8 thumbs per call) in **Promo Filter Mode** on `pages/thumbs/*.jpg` to drop scanlation credits, Discord banners, and blank spacers.
+
+### Step 2: Stitch, Detect, Seam-Union & Curate Panels
+
+1. Stitch kept pages (`manhwa` heals page breaks; `--mode manga` for RTL):
+   `python .agents/skills/manga-editor/scripts/stitch_and_chunk.py --work-dir "<work_dir>" --mode manhwa --dropped-pages "<1,14>"`
+2. Fan out `@panel-cutter` in **Panel Detection Mode** on `chunks_preview/chunk_*.jpg` returning `panels` + verbatim `gutter_texts`; merge into `detections.json`.
+3. Crop raw panels (`panels/p_NNNN.png`):
+   `python .agents/skills/manga-editor/scripts/crop_and_prep_16x9.py --work-dir "<work_dir>" --detections "<work_dir>/detections.json" --chapter-number <N> --series-slug "<slug>"`
+4. Build 4x4 curation sheets (`--preset curate`), curate via `@panel-cutter`, save `curation.json`, and run `apply_curation.py --work-dir "<work_dir>" --curation "<work_dir>/curation.json"`.
+
+### Step 3: Story, Storyboard & 3-Tier Memory (Main Chat ONLY)
+
+Run **directly in the main conversation** (no subagents):
+1. Build 3x2 story sheets: `python .agents/skills/manga-editor/scripts/build_contact_sheets.py --work-dir "<work_dir>" --preset story`.
+2. Read `series/<slug>/series_bible.json`, `story_memory.md`, `chapters/ch_{N-1:04d}/summary.md` (if `N > 1`), `<work_dir>/panels.json` (`gutter_text_before`/`after`), and the style/narration/audio guides.
+3. View `story_sheets/story_*.jpg` with `read_file` in reading order and write `storyboard.json` + `memory_delta.json` (`>= 50%` Devanagari, English loanwords in Latin, zero Romanized Hindi, valid presets/transitions/SFX).
+4. Validate & commit:
    ```bash
-   python .agents/skills/manga-editor/scripts/build_contact_sheets.py --work-dir "<chapter_work_dir>" --preset story
+   python .agents/skills/manga-editor/scripts/validate_stage.py --stage storyboard --file "<work_dir>/storyboard.json"
+   python .agents/skills/manga-editor/scripts/validate_stage.py --stage memory_delta --file "<work_dir>/memory_delta.json"
+   python .agents/skills/manga-editor/scripts/apply_memory_delta.py --series "<slug>" --delta "<work_dir>/memory_delta.json"
    ```
-2. **Load continuity & style rules**:
-   - Read `series/<slug>/series_bible.json` and `series/<slug>/story_memory.md`.
-   - If `chapter_number > 1`, read `series/<slug>/chapters/ch_{N-1:04d}/summary.md`.
-   - Read `<chapter_work_dir>/panels.json` (paying close attention to every `gutter_text_before` and `gutter_text_after` entry).
-   - Follow `resources/narration-rules.md`, `resources/visual-style-guide.md`, `resources/audio-sfx-guide.md`, and `resources/audio-catalog.json`.
-3. **Inspect & author directly**:
-   - View `<chapter_work_dir>/story_sheets/story_*.jpg` with `read_file` in reading order to read every speech bubble, facial expression, and action beat.
-   - Write `<chapter_work_dir>/storyboard.json` (`StoryboardDoc`):
-     - Cover every panel in reading order (`1–3` panels per beat; match single vs. multi-panel camera presets).
-     - Write natural Hinglish in **Devanagari + English Latin** (`>= 50%` Devanagari words, zero Romanized Hindi, numbers as Hindi words, cold-open directly into the story).
-     - Use valid Drama 3 `emotion` + `voice` (`tone`, `pace`, `intensity`), presets obeying `IMPACT_CAPS`, `transition_in <= 0.30 s`, and real `sfx` tags/filenames from `audio-catalog.json`.
-   - Write `<chapter_work_dir>/memory_delta.json` (`MemoryDelta`): new/updated characters, `merge_entities` when a mystery alias resolves to a real character, new world terms, 3–5 `summary_bullets`, `ending_cliffhanger`, and optional `arc_compression`.
-4. **Validate & commit continuity**:
-   ```bash
-   python .agents/skills/manga-editor/scripts/validate_stage.py --stage storyboard --file "<chapter_work_dir>/storyboard.json"
-   python .agents/skills/manga-editor/scripts/validate_stage.py --stage memory_delta --file "<chapter_work_dir>/memory_delta.json"
-   python .agents/skills/manga-editor/scripts/apply_memory_delta.py --series "<slug>" --delta "<chapter_work_dir>/memory_delta.json"
-   ```
-   Fix any schema/Hinglish/SFX validation error immediately before moving on.
-5. **Context Hygiene Rule**: Every 2–3 chapters in a multi-chapter session, right after `apply_memory_delta.py` succeeds, remind the user to run:
-   `/compact Keep active series slug only; reload series_bible.json and story_memory.md for next chapter.`
+5. **Context Hygiene:** Every 2–3 chapters right after `apply_memory_delta.py`, prompt `/compact Keep active series slug only; reload series_bible.json and story_memory.md`.
 
----
+### Step 4: Cloud Dual T4 Voiceover (`prepare_kaggle_voice_job.py`)
 
-## Step 4: Voiceover & Timing on Kaggle Dual T4 (`prepare_kaggle_voice_job.py` + Kaggle MCP)
+1. Package `storyboard.json`: `python .agents/skills/manga-editor/scripts/prepare_kaggle_voice_job.py package --storyboard "<work_dir>/storyboard.json" --out-dir "<work_dir>/kaggle_pkg" --kaggle-user "<kaggle_user>"` (synthesizes `outro_signoff.wav` once if absent; supports `--hold-seconds 300` for two-way multi-chapter GPU batches via `enqueue` / `status`).
+2. Run `prepare_kaggle_voice_job.py guard` / `push` (`{}` from `GetKernelSessionStatus` = `QUEUED` — never push duplicate GPU jobs). Download `voice.wav`, `timeline.json`, `outro_signoff.wav`, and `report.json` into `<work_dir>/voice_out/` and run `verify`.
 
-1. Package the validated `storyboard.json` for Kaggle (`NvidiaTeslaT4`, embedding the storyboard + `audio-catalog.json` metadata into `phase5a_voiceover_job.py`):
-   ```bash
-   python .agents/skills/manga-editor/scripts/prepare_kaggle_voice_job.py package --storyboard "<chapter_work_dir>/storyboard.json" --out-dir "<chapter_work_dir>/kaggle_pkg" --kaggle-user "<kaggle_user>"
-   ```
-   *(Optional one-time CPU caching: push [cache_drama3_model_cpu.py](resources/kaggle_templates/cache_drama3_model_cpu.py) on CPU (`0` GPU quota) to cache `Drama-35B-A3B-v3-Q5_K.gguf` into a private Kaggle Dataset; otherwise [phase5a_voiceover.py](resources/kaggle_templates/phase5a_voiceover.py) downloads weights automatically into `/tmp`.)*
-2. **Duplicate-GPU-Push Guard & Launch:** Before pushing a GPU version, check active session status (`prepare_kaggle_voice_job.py guard --kaggle-user "<kaggle_user>" --kernel-slug "<slug>"` or `push --job-dir "<chapter_work_dir>/kaggle_pkg"`). Remember `{}` from Kaggle `GetKernelSessionStatus` means **`QUEUED`** (not unstarted/failed)—**never** push a second GPU version over a `QUEUED` or `RUNNING` session unless you explicitly cancel it first (`--cancel-existing` or `DeleteKernel`), or Kaggle's 2-session batch GPU cap will lock the queue. Use `prepare_kaggle_voice_job.py push` (or raw `SaveKernel` with `machineShape="NvidiaTeslaT4"` and `datasetDataSources=["<kaggle_user>/jumbo-speechcpp-cuda75", ...]`) rather than bare MCP `save_notebook` if dataset attachments are needed. Wait cleanly until `COMPLETE`, then download `voice.wav`, `timeline.json`, `narrator_female.voice.gguf`, and `report.json` (plus `beats/*.wav`) into `<chapter_work_dir>/voice_out/`.
-3. **Optional Safe Two-Way 5-Minute Hold Mode (Back-to-Back Chapters, No Tunnels):** Pass `--hold-seconds 300 --poll-seconds 30 --queue-dataset "<kaggle_user>/manga-editor-voice-queue" --status-dataset "<kaggle_user>/manga-editor-voice-status"` to `package` (requires `KAGGLE_API_TOKEN` via Kaggle Secrets or mounted token dataset on the worker). After each chapter finishes, the warm GPU writes `outputs/<ch_id>/voice.wav` + `timeline.json` and pushes two-way `status.json` updates (`picked_up` → `completed` with chapter audio/timeline → `idle_hold` → `exited`) while polling `QUEUE_DATASET_REF`. Enqueue the next chapter and read live status/pull completed chapters mid-session without stopping the GPU:
-   ```bash
-   python .agents/skills/manga-editor/scripts/prepare_kaggle_voice_job.py enqueue --storyboard "<next_ch>/storyboard.json" --queue-dataset "<kaggle_user>/manga-editor-voice-queue"
-   python .agents/skills/manga-editor/scripts/prepare_kaggle_voice_job.py status --status-dataset "<kaggle_user>/manga-editor-voice-status" --pull-dir "<series_work_dir>/voice_pulled"
-   ```
-4. Verify downloaded outputs and validate `TimelineDoc` (`lead_s` SFX pre-roll, `>= 1.5s` beat slots, WAV duration sync):
-   ```bash
-   python .agents/skills/manga-editor/scripts/prepare_kaggle_voice_job.py verify --out-dir "<chapter_work_dir>/voice_out" --storyboard "<chapter_work_dir>/storyboard.json"
-   ```
+### Step 5: Audio Mix & Clean Chapter Render (`prepare_kaggle_render_job.py`)
 
-## Step 5: Audio Mixing & CPU 1080p Render (`prepare_kaggle_render_job.py` + Kaggle CPU Fan-Out)
+1. Package panels, storyboard, timeline, `voice.wav`, `shared_assets/`, and [watermark_e.png](resources/assets/watermark_e.png):
+   `python .agents/skills/manga-editor/scripts/prepare_kaggle_render_job.py package --panels-manifest "<work_dir>/panels.json" --storyboard "<work_dir>/storyboard.json" --timeline "<work_dir>/voice_out/timeline.json" --voice-wav "<work_dir>/voice_out/voice.wav" --out-dir "<work_dir>/render_pkg" --kaggle-user "<kaggle_user>" --num-chunks 5`
+2. Fan out `chunk_1_of_5.py`..`chunk_5_of_5.py` on Kaggle CPU (`enableGpu=false`), then run `join_job.py` (`phase5b_render_cpu.py`: `-15 LUFS` audio master, top-right `え` watermark, **no outro baked in**).
+3. Save to `series/<slug>/chapters/ch_NNNN/chapter_clean.mp4` and run `prepare_kaggle_render_job.py verify --video ... --timeline ...`.
 
-1. Package raw `panels/p_NNNN.png`, `panels.json`, `storyboard.json`, `timeline.json`, `voice.wav`, and `shared_assets/` into `job.tar` + parallel CPU scripts (`CHUNK_INDEX` `1..N`, `NUM_CHUNKS <= 5`, `0` GPU quota):
-   ```bash
-   python .agents/skills/manga-editor/scripts/prepare_kaggle_render_job.py package --panels-manifest "<chapter_work_dir>/panels.json" --storyboard "<chapter_work_dir>/storyboard.json" --timeline "<chapter_work_dir>/voice_out/timeline.json" --voice-wav "<chapter_work_dir>/voice_out/voice.wav" --out-dir "<chapter_work_dir>/render_pkg" --kaggle-user "<kaggle_user>" --num-chunks 5
-   ```
-2. Upload `<chapter_work_dir>/render_pkg/dataset/job.tar` to private Kaggle Dataset `<kaggle_user>/manga-editor-render-job`, then fan out **up to 5 concurrent Kaggle CPU kernels** (`enableGpu=false`, attaching `<kaggle_user>/manga-editor-render-job`) running `chunk_1_of_5.py` … `chunk_5_of_5.py` (each using all 4 CPU cores via `ProcessPoolExecutor`).
-3. Run `join_job.py` on Kaggle CPU (attaching the render dataset + the 5 completed chunk kernels via `kernelDataSources`) to run [phase5b_render_cpu.py](resources/kaggle_templates/phase5b_render_cpu.py) audio mastering (`-3.0 dB` vocal EQ pocket at `1–3 kHz`, `sidechaincompress` ducking, `lead_s` SFX triggers, 2-pass `-15 LUFS / -1 dBTP` `loudnorm`), lossless `-c:v copy` concat, and AAC mux into `final.mp4`.
-4. Download `final.mp4` into `<chapter_work_dir>/render_out/final.mp4` and verify resolution (`1920x1080 @ 30fps`), timeline duration sync, and integrated LUFS:
-   ```bash
-   python .agents/skills/manga-editor/scripts/prepare_kaggle_render_job.py verify --video "<chapter_work_dir>/render_out/final.mp4" --timeline "<chapter_work_dir>/voice_out/timeline.json"
-   ```
+### Step 5.5: Interactive Gate, Batch Mode & Episode Assembly (`assemble_episode.py`)
 
-## Step 6: Final QA (`@video-qa`) & YouTube Packaging
-
-1. Run deterministic video/audio/frame/memory QA on the rendered `final.mp4`:
-   ```bash
-   python .agents/skills/manga-editor/scripts/qa_video.py --video "<chapter_work_dir>/render_out/final.mp4" --timeline "<chapter_work_dir>/voice_out/timeline.json" --series-dir "series/<slug>" --out-dir "<chapter_work_dir>/qa_out"
-   ```
-   Confirms `1920x1080 @ 30fps`, duration diff `<= 0.25s`, valid audio loudness, 6 non-black sample frames (`qa_frames.jpg`), and **Memory Gate** (`series_bible.json`, `story_memory.md`, `chapters/ch_NNNN/summary.md`, and `memory_log.jsonl` `delta_sha256`).
-2. Spawn `@video-qa` to inspect `<chapter_work_dir>/qa_out/qa_frames.jpg`, verify `qa_report.json` (`"status": "PASS"`), read [youtube-packaging-guide.md](resources/youtube-packaging-guide.md), and generate `<chapter_work_dir>/youtube_package.md` (3 browse-first title options, SEO description, and `8–12` tags grounded in `ch_NNNN/summary.md` + `series_bible.json`).
-
-## Step 7: Series Thumbnail Engine (`fetch_series_art.py` + `build_thumbnail.py`, Zero AI Generation)
-
-Every thumbnail uses **real manhwa artwork** composited locally with Pillow + headless Chromium (with Pillow fallback)—never AI image generation models. See [thumbnail-design-guide.md](resources/thumbnail-design-guide.md).
-
-- **Chapter 1 (Create & Lock Master Series Style):**
-  1. Fetch high-res Right-side peak/cover art via 3-tier lookup (AniList/Fandom -> web cover art `>= 800px` -> local climax panel, honoring manual `series/<slug>/thumbnail_master/assets/right_peak.png`):
-     ```bash
-     python .agents/skills/manga-editor/scripts/fetch_series_art.py --title "<Series Title>" --series-dir "series/<slug>" --panels-dir "<chapter_work_dir>/panels" --out-dir "<chapter_work_dir>/thumb_art"
-     ```
-  2. Build and lock `series/<slug>/thumbnail_master/master_spec.json`, `thumbnail_theme` (`primary`, `accent`, `glow`) in `series_bible.json`, `thumb_ep1.jpg` (`1280x720`, `< 2 MB`), `thumb_feed_test.jpg` (`168px` mobile dark/light preview), and `thumb_gate_report.json`:
-     ```bash
-     python .agents/skills/manga-editor/scripts/build_thumbnail.py build-master --series-dir "series/<slug>" --panels-dir "<chapter_work_dir>/panels" --right-art "<chapter_work_dir>/thumb_art/right_peak.png" --easter-egg "<1-WORD-ENDGAME-HINT>" --duration "<MM:SS>"
-     ```
-  3. Visually inspect `thumb_ep1.jpg` and `thumb_feed_test.jpg` via `@video-qa` before upload.
-- **Chapter 2+ (Instant `< 1s` Episode Bump):**
+- **Interactive mode (default):** After each `chapter_clean.mp4`, **pause and ask** whether to render another chapter OR assemble + package now.
+- **Autonomous batch mode:** When multiple PDFs arrive up front with no-ask instructions, pipeline all chapters cleanly (`hold` GPU + CPU chunks), then assemble once at the end.
+- **Assemble:** Merge any chapters (`--range 1-3 --episode 1`, `4-6 --episode 2`, or `1-6 --badge "CH 1-6"`) via lossless `-c copy` + **one** smooth `0.4s` dissolve into a blurred theme-tinted `え` Subscribe outro + female sign-off (`outro_signoff.wav`), emitting timestamps + `episodes` ledger:
   ```bash
-  python .agents/skills/manga-editor/scripts/build_thumbnail.py bump-episode --series-dir "series/<slug>" --episode <N>
+  python .agents/skills/manga-editor/scripts/assemble_episode.py --series-dir "series/<slug>" --range 1-3 --episode 1 --out "<ep_dir>/episode_1.mp4" --outro-wav "<work_dir>/voice_out/outro_signoff.wav" --youtube-package "<ep_dir>/youtube_package.md"
   ```
-  Reuses the locked master composition and swaps **only** `#N` (`#2`, `#3`, ..., `#104`) while running the `1280x720` `< 2 MB` Quality Gate.
+
+### Step 6: Final QA (`@video-qa`) & YouTube Packaging
+
+1. Run `python .agents/skills/manga-editor/scripts/qa_video.py --video "<mp4>" --timeline "<work_dir>/voice_out/timeline.json" --series-dir "series/<slug>" --out-dir "<work_dir>/qa_out"`.
+2. Spawn `@video-qa` to inspect `qa_frames.jpg` and write `youtube_package.md` (3 browse-first titles, SEO description, `8–12` tags, chapter timestamps).
+
+### Step 7: Series Thumbnail Engine (`fetch_series_art.py` + `build_thumbnail.py`)
+
+Zero AI image generation — real manhwa art composited with Chromium (`CHROME_BIN` optional) + Pillow fallback:
+- **Chapter 1:** Run `fetch_series_art.py` -> `build_thumbnail.py build-master --series-dir "series/<slug>" --panels-dir "<work_dir>/panels" --right-art "<art_dir>/right_peak.png" --easter-egg "<WORD>" --duration "<MM:SS>"`; visually inspect `thumb_ep1.jpg` and `thumb_feed_test.jpg` (`168px` dark/light preview, `1280x720 < 2 MB`).
+- **Chapter 2+ / Compilations (`< 1s`):** Run `build_thumbnail.py bump-episode --series-dir "series/<slug>" --episode <N>` (or `--badge "CH 1-6"`).
+
+## Examples
+
+1. **Interactive Chapter-by-Chapter:** User drops `ch1.pdf` -> run Steps 0–5 -> save `ch_0001/chapter_clean.mp4` -> pause and ask whether to continue to `ch2.pdf` or assemble Episode `#1` now.
+2. **Autonomous Multi-Chapter + Compilation:** User provides Chapters 1–6 with *"run all and make Ep 1, Ep 2, and CH 1-6 mega compilation"* -> pipeline voiceover with `--hold-seconds 300`, render `ch_0001..ch_0006/chapter_clean.mp4`, then run `assemble_episode.py` + `build_thumbnail.py bump-episode` for `#1`, `#2`, and `CH 1-6`.
+
+## Limitations
+
+- Designed strictly for static-panel manga/manhwa PDFs (no live-action footage editing).
+- Uses real artwork only (never calls AI image generation models).
+- Cloud Drama 3 voice synthesis requires Kaggle Dual T4 access; offline verification checks schemas, crops, thumbnails, assembly, and dry-synth/synthetic audio only.
+
+## Troubleshooting
+
+| Error / Symptom | Cause | Solution |
+| --- | --- | --- |
+| `GetKernelSessionStatus` returns `{}` | Kaggle session is `QUEUED` | Wait or pass `--cancel-existing` before `push`; never duplicate GPU jobs |
+| `ffmpeg` not found on `PATH` | Missing local FFmpeg binary | Install FFmpeg or `pip install imageio-ffmpeg` |
+| Hinglish validation fails | Romanized Hindi or `< 50%` Devanagari | Rewrite Hindi verbs/grammar in Devanagari; keep only loanwords in Latin |
+| `bump-episode` slow or Chromium missing | Offline container without Chrome | Automatic Pillow fallback engages; pass `--no-chromium` for instant `<0.3s` badge swaps |

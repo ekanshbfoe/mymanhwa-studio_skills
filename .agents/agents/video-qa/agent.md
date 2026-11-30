@@ -37,5 +37,5 @@ You verify that a rendered chapter `final.mp4` is publication-ready, produce its
      1. Run `fetch_series_art.py` to source clean high-res Right-side peak art (Tier 1 AniList/Fandom -> Tier 2 web cover `>= 800px` -> Tier 3 local climax panel; manual `thumbnail_master/assets/right_peak.png` takes precedence).
      2. Run `build_thumbnail.py build-master` pairing a dramatic Chapter 1 underdog panel on the Left with peak art on the Right, adaptive series theme colors, `#1` badge, and 1 foreshadowing Easter-egg word.
      3. Inspect `thumb_ep1.jpg` and `thumb_feed_test.jpg` via `read_file` (`168px` dark/light mobile readability, `1280x720` `< 2 MB`, bottom-right duration pill clearance).
-   - **Chapter 2+ (Instant Episode Bump):**
-     Run `build_thumbnail.py bump-episode --series-dir "<series_dir>" --episode <N>` to swap **only `#N`** on the locked master canvas in `< 1s` and verify `"status": "PASS"`.
+   - **Chapter 2+ / Compilations (Instant Badge Bump):**
+     Run `build_thumbnail.py bump-episode --series-dir "<series_dir>" --episode <N>` (or `--badge "CH 1-6"` / `--badge "FULL"` for mega-compilations) to swap **only** the badge on the locked master canvas in `< 1s` and verify `"status": "PASS"`. If an assembled multi-chapter episode (`assemble_episode.py`) exists, ensure exact chapter timestamps are included in `youtube_package.md`.

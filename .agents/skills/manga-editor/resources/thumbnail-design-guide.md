@@ -28,7 +28,9 @@ Store `thumbnail_theme` (`primary`, `accent`, `glow`) inside `series/<slug>/seri
 | Frost-Steel / Dragon | `#0F1B2E` | `#38BDF8` | `#E11D48` | *A Dragonslayer's Peerless Regression* |
 | Shadow / Necromancer | `#140B29` | `#A855F7` | `#22D3EE` | Shadow-monarch / dungeon hunters |
 | Crimson / Murim | `#220A0E` | `#F97316` | `#FACC15` | Martial-arts / blood-sect series |
-| Emerald / Regression System | `#081C18` | `#10B981` | `#A3E635` | System / academy / healer builds |
+| Emerald / System | `#081C18` | `#10B981` | `#A3E635` | System / academy / slice-of-life builds |
+| Sakura / Romcom | `#1E1024` | `#F472B6` | `#FB7185` | Office romcom / campus crush secrets |
+| Noir / Thriller | `#0B0F17` | `#EAB308` | `#EF4444` | Mystery / psychological thriller |
 
 ## 4. Typesetting (`typeset`), 168px Feed Test (`feed`), & Quality Gate (`gate`)
 
