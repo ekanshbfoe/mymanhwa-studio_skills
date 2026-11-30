@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Pydantic v2 data contracts and validators for the manga-editor pipeline.
 
 Matches Phase 1 rules in:
@@ -777,6 +778,7 @@ class SeriesBible(BaseModel):
     arcs: list[dict[str, Any]] = Field(default_factory=list)
     thumbnail_theme: ThumbnailTheme | None = None
     thumbnail_master: ThumbnailMasterInfo | None = None
+    episodes: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 STAGE_MODELS: dict[str, type[BaseModel]] = {

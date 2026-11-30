@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Master Series Thumbnail Engine (Zero AI Image Generation).
 
 Composites real manhwa Chapter 1 ("Before / Underdog") + Peak Form ("After") artwork
@@ -41,6 +42,8 @@ THEME_PRESETS: dict[str, dict[str, str]] = {
     "shadow": {"primary": "#140B29", "accent": "#A855F7", "glow": "#22D3EE"},
     "crimson": {"primary": "#1F0910", "accent": "#F97316", "glow": "#EF4444"},
     "system": {"primary": "#071A17", "accent": "#10B981", "glow": "#A3E635"},
+    "romcom": {"primary": "#1E1024", "accent": "#F472B6", "glow": "#FB7185"},
+    "thriller": {"primary": "#0B0F17", "accent": "#EAB308", "glow": "#EF4444"},
 }
 
 
@@ -69,12 +72,17 @@ def infer_series_theme(
 ) -> dict[str, str]:
     """Select an adaptive per-series color palette from title mood or AniList hint."""
     low = title.lower()
-    if any(k in low for k in ("dragon", "frost", "ice", "regression", "knight", "sword")):
+    tokens = set(re.findall(r"[a-z0-9]+", low))
+    if tokens & {"dragon", "dragonslayer", "frost", "ice", "regression", "knight", "sword"} or "dragonslayer" in low:
         base = dict(THEME_PRESETS["dragonslayer"])
-    elif any(k in low for k in ("shadow", "necromancer", "monarch", "solo", "abyss", "dark")):
+    elif tokens & {"shadow", "necromancer", "monarch", "solo", "abyss", "dark"}:
         base = dict(THEME_PRESETS["shadow"])
-    elif any(k in low for k in ("murim", "demon", "blood", "hell", "martial")):
+    elif tokens & {"murim", "demon", "blood", "hell", "martial"}:
         base = dict(THEME_PRESETS["crimson"])
+    elif tokens & {"love", "crush", "romance", "romcom", "marriage", "marry", "campus", "office", "date", "senpai"}:
+        base = dict(THEME_PRESETS["romcom"])
+    elif tokens & {"thriller", "mystery", "murder", "stalker", "secret", "lie", "psycho"}:
+        base = dict(THEME_PRESETS["thriller"])
     else:
         base = dict(THEME_PRESETS["system"])
 
@@ -104,6 +112,10 @@ def infer_easter_egg(title: str, terms: dict[str, Any] | None = None) -> str:
         return "GOD"
     if "king" in low or "emperor" in low:
         return "EMPEROR"
+    if any(k in low for k in ("love", "crush", "romance", "romcom", "marry", "marriage", "date")):
+        return "OBSESSIVE"
+    if any(k in low for k in ("thriller", "mystery", "murder", "stalker", "secret")):
+        return "EXPOSED"
     if terms:
         for k in terms:
             tok = re.sub(r"[^A-Za-z0-9+ ]+", "", k).strip().upper()
@@ -295,21 +307,29 @@ def compose_split_base(
 # ---------------------------------------------------------------------------
 
 def find_chromium() -> str | None:
-    """Locate Chrome / Chromium / Edge executable if available on host."""
+    """Locate Chrome / Chromium / Edge executable across Linux, macOS, and Windows."""
+    env_bin = os.environ.get("CHROME_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
     for name in ("google-chrome", "chromium", "chromium-browser", "chrome", "msedge"):
         found = shutil.which(name)
         if found:
             return found
-    for cand in (
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    pf = os.environ.get("PROGRAMFILES", "")
+    pf86 = os.environ.get("PROGRAMFILES(X86)", "")
+    cands = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/usr/bin/google-chrome",
         "/usr/bin/chromium",
-    ):
-        if Path(cand).exists():
+    ]
+    for base in (pf, pf86):
+        if base:
+            cands.extend([
+                os.path.join(base, "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe"),
+            ])
+    for cand in cands:
+        if Path(cand).is_file():
             return cand
     return None
 
@@ -320,16 +340,22 @@ def _find_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFo
         if bold
         else ["arial.ttf", "DejaVuSans.ttf", "Arial.ttf"]
     )
-    for folder in (
-        "C:/Windows/Fonts",
+    windir = os.environ.get("WINDIR", "")
+    folders = [
         "/usr/share/fonts/truetype/dejavu",
+        "/usr/share/fonts/truetype/liberation",
         "/System/Library/Fonts/Supplemental",
-    ):
+    ]
+    if windir:
+        folders.append(os.path.join(windir, "Fonts"))
+    for folder in folders:
         for name in names:
-            try:
-                return ImageFont.truetype(str(Path(folder) / name), size)
-            except OSError:
-                continue
+            p = Path(folder) / name
+            if p.is_file():
+                try:
+                    return ImageFont.truetype(str(p), size)
+                except OSError:
+                    continue
     return ImageFont.load_default()
 
 
@@ -344,17 +370,26 @@ def _save_under_2mb_jpeg(rgb: Image.Image, dest: Path, max_bytes: int = MAX_JPEG
     return dest.stat().st_size
 
 
+def _resolve_badge_text(episode: int | None, badge: str | None) -> str | None:
+    if badge and badge.strip():
+        return badge.strip().upper()
+    if episode is not None:
+        return f"#{episode}"
+    return None
+
+
 def _build_overlay_html(
     base_name: str,
     episode: int | None,
     easter_egg: str,
     theme: dict[str, str],
+    badge: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Build deterministic 1280x720 HTML/CSS overlay for episode badge (optional) + 1 Easter-egg word."""
     accent = html.escape(theme["accent"], quote=True)
     glow = html.escape(theme["glow"], quote=True)
     primary = html.escape(theme["primary"], quote=True)
-    badge_text = f"#{episode}" if episode is not None else ""
+    badge_text = _resolve_badge_text(episode, badge)
     egg_text = html.escape(easter_egg.strip().upper(), quote=False)
 
     # Dynamic condensed size so longer words like DRAGONSLAYER fit comfortably in Left half
@@ -363,12 +398,19 @@ def _build_overlay_html(
     egg_left = 34
 
     boxes: list[dict[str, Any]] = []
-    if episode is not None:
-        badge_w = 135 + max(0, len(badge_text) - 2) * 44
+    if badge_text is not None:
+        badge_font_px = 58 if len(badge_text) >= 5 else 78
+        badge_w = min(480, 120 + len(badge_text) * (36 if badge_font_px == 58 else 46))
         boxes.append({"id": "episode_badge", "text": badge_text, "box": [32, 26, badge_w, 108]})
+    else:
+        badge_font_px = 78
     boxes.append({"id": "easter_egg", "text": easter_egg.strip().upper(), "box": [egg_left, egg_top, 515, 96]})
 
-    badge_html = f'<div class="badge"><span>{html.escape(badge_text)}</span></div>' if episode is not None else ""
+    badge_html = (
+        f'<div class="badge"><span style="font-size:{badge_font_px}px">{html.escape(badge_text)}</span></div>'
+        if badge_text is not None
+        else ""
+    )
 
     html_doc = f"""<!doctype html>
 <html>
@@ -469,13 +511,14 @@ def _render_typeset_chromium(
     easter_egg: str,
     theme: dict[str, str],
     chrome_exe: str,
+    badge: str | None = None,
 ) -> tuple[bool, str, list[dict[str, Any]]]:
     """Render composite + typography via headless Chromium screenshot (JPG or PNG)."""
     with tempfile.TemporaryDirectory(prefix="thumb_typeset_") as tmp_str:
         tmp_dir = Path(tmp_str)
         base_copy = tmp_dir / "base.png"
         shutil.copyfile(base_path, base_copy)
-        html_doc, boxes = _build_overlay_html("base.png", episode, easter_egg, theme)
+        html_doc, boxes = _build_overlay_html("base.png", episode, easter_egg, theme, badge=badge)
         html_path = tmp_dir / "thumb.html"
         html_path.write_text(html_doc, encoding="utf-8")
         shot_png = tmp_dir / "shot.png"
@@ -510,13 +553,13 @@ def _render_typeset_chromium(
             return False, f"chromium failed: {exc}", boxes
 
 
-def _draw_skewed_badge(canvas_rgba: Image.Image, episode: int, theme: dict[str, str]) -> dict[str, Any]:
-    """Draw a 4x-supersampled skewed #N episode badge matching Chromium CSS styling in ~25ms."""
+def _draw_skewed_badge(canvas_rgba: Image.Image, badge_text: str, theme: dict[str, str]) -> dict[str, Any]:
+    """Draw a 3x-supersampled skewed badge matching Chromium CSS styling in ~25ms."""
     accent_rgb = _hex_to_rgb(theme["accent"], (56, 189, 248))
     glow_rgb = _hex_to_rgb(theme["glow"], (225, 29, 72))
-    badge_text = f"#{episode}"
     s = 3  # 3x supersampling for crisp anti-aliased skewed edges
-    badge_font = _find_font(78 * s, bold=True)
+    font_px = 58 if len(badge_text) >= 5 else 78
+    badge_font = _find_font(font_px * s, bold=True)
     tmp_draw = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
     tb = tmp_draw.textbbox((0, 0), badge_text, font=badge_font)
     tw, th = tb[2] - tb[0], tb[3] - tb[1]
@@ -570,6 +613,7 @@ def _render_typeset_pillow(
     easter_egg: str,
     theme: dict[str, str],
     draw_egg: bool = True,
+    badge: str | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministic Pillow renderer / fallback."""
     accent_rgb = _hex_to_rgb(theme["accent"], (56, 189, 248))
@@ -577,8 +621,9 @@ def _render_typeset_pillow(
 
     canvas = Image.open(base_path).convert("RGBA")
     boxes: list[dict[str, Any]] = []
-    if episode is not None:
-        boxes.append(_draw_skewed_badge(canvas, episode, theme))
+    badge_text = _resolve_badge_text(episode, badge)
+    if badge_text is not None:
+        boxes.append(_draw_skewed_badge(canvas, badge_text, theme))
 
     if draw_egg:
         overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
@@ -619,14 +664,15 @@ def render_thumbnail_with_overlay(
     theme: dict[str, str],
     prefer_chromium: bool = True,
     draw_egg: bool = True,
+    badge: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Composite crisp episode badge + Easter-egg overlay using Chromium or Pillow fallback."""
     chrome = find_chromium() if prefer_chromium else None
     if chrome and draw_egg:
-        ok, engine, boxes = _render_typeset_chromium(base_path, out_img, episode, easter_egg, theme, chrome)
+        ok, engine, boxes = _render_typeset_chromium(base_path, out_img, episode, easter_egg, theme, chrome, badge=badge)
         if ok:
             return engine, boxes
-    boxes = _render_typeset_pillow(base_path, out_img, episode, easter_egg, theme, draw_egg=draw_egg)
+    boxes = _render_typeset_pillow(base_path, out_img, episode, easter_egg, theme, draw_egg=draw_egg, badge=badge)
     return "pillow", boxes
 
 
@@ -937,14 +983,18 @@ def build_master(
 
 def bump_episode(
     series_dir: Path,
-    episode: int,
+    episode: int | None = None,
+    badge: str | None = None,
     out_dir: Path | None = None,
     duration: str = "10:15",
     feed_test: bool = False,
     prefer_chromium: bool = True,
 ) -> dict[str, Any]:
-    """Reuse locked master_base.png and swap ONLY the #N badge in < 1 second."""
+    """Reuse locked master_base.png and swap ONLY the #N / compilation badge in < 1 second."""
     t0 = time.perf_counter()
+    badge_text = _resolve_badge_text(episode, badge)
+    if badge_text is None:
+        raise ValueError("Provide either --episode N or --badge LABEL.")
     master_dir = series_dir / "thumbnail_master"
     spec_path = master_dir / "master_spec.json"
     base_path = master_dir / "master_base.png"
@@ -952,11 +1002,15 @@ def bump_episode(
         raise FileNotFoundError(f"Master thumbnail not locked at {master_dir}. Run build-master first.")
 
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    ep_name = f"thumb_ep{episode}.jpg"
+    if episode is not None:
+        ep_name = f"thumb_ep{episode}.jpg"
+    else:
+        slug_badge = re.sub(r"[^a-z0-9]+", "_", badge_text.lower()).strip("_") or "badge"
+        ep_name = f"thumb_{slug_badge}.jpg"
     master_ep_jpg = master_dir / ep_name
     egg_base_path = master_dir / "master_egg_base.png"
     if egg_base_path.is_file():
-        # Fast-path (< 1s): swap ONLY #N onto Chromium-typeset master_egg_base.png
+        # Fast-path (< 1s): swap ONLY badge onto Chromium-typeset master_egg_base.png
         engine_badge, badge_boxes = render_thumbnail_with_overlay(
             egg_base_path,
             master_ep_jpg,
@@ -965,6 +1019,7 @@ def bump_episode(
             theme=spec["theme"],
             prefer_chromium=False,
             draw_egg=False,
+            badge=badge_text,
         )
         engine = f"fast_{engine_badge}"
         boxes = badge_boxes + [{"id": "easter_egg", "text": spec["easter_egg"], "box": [34, 588, 515, 96]}]
@@ -976,20 +1031,24 @@ def bump_episode(
             easter_egg=spec["easter_egg"],
             theme=spec["theme"],
             prefer_chromium=prefer_chromium,
+            badge=badge_text,
         )
     gate = run_quality_gate(master_ep_jpg, boxes=boxes)
 
     feed_path: Path | None = None
     if feed_test:
-        feed_path = master_dir / f"thumb_ep{episode}_feed_test.jpg"
+        feed_path = master_dir / f"{master_ep_jpg.stem}_feed_test.jpg"
+        label_part = f"Ep.{episode}" if episode is not None else badge_text
         render_feed_test(
             master_ep_jpg,
             feed_path,
-            title=f"{spec['title']} Ep.{episode} | Manhwa Recap in Hindi",
+            title=f"{spec['title']} {label_part} | Manhwa Recap in Hindi",
             duration=duration,
         )
 
-    spec["last_episode"] = episode
+    if episode is not None:
+        spec["last_episode"] = episode
+    spec["last_badge"] = badge_text
     spec["updated_at"] = datetime.now(timezone.utc).isoformat()
     spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -999,7 +1058,8 @@ def bump_episode(
         master_info={
             "spec_path": str(spec_path),
             "easter_egg": spec["easter_egg"],
-            "last_episode": episode,
+            "last_episode": spec.get("last_episode", 1),
+            "last_badge": badge_text,
             "render_engine": engine,
         },
     )
@@ -1018,6 +1078,7 @@ def bump_episode(
     return {
         "status": gate["status"],
         "episode": episode,
+        "badge": badge_text,
         "elapsed_ms": elapsed_ms,
         "render_engine": engine,
         "thumb_path": str(out_ep_jpg),
@@ -1050,9 +1111,10 @@ def build_parser() -> argparse.ArgumentParser:
     bm.add_argument("--theme-hint", default=None, help="Optional AniList cover color hex hint.")
     bm.add_argument("--no-chromium", action="store_true", help="Force Pillow fallback instead of headless Chromium.")
 
-    be = sub.add_parser("bump-episode", help="Reuse locked master canvas and swap ONLY #N badge.")
+    be = sub.add_parser("bump-episode", help="Reuse locked master canvas and swap ONLY #N or compilation badge.")
     be.add_argument("--series-dir", type=Path, required=True, help="Series memory folder.")
-    be.add_argument("--episode", type=int, required=True, help="New episode number (#2, #3, ..., #104).")
+    be.add_argument("--episode", type=int, default=None, help="New episode number (#2, #3, ..., #104).")
+    be.add_argument("--badge", default=None, help="Custom badge label override (e.g. 'CH 1-6', 'FULL').")
     be.add_argument("--out-dir", type=Path, default=None, help="Optional extra output copy directory.")
     be.add_argument("--duration", default="10:15", help="Duration string if --feed-test is enabled.")
     be.add_argument("--feed-test", action="store_true", help="Also emit 168px feed test for bumped episode.")
@@ -1097,6 +1159,7 @@ def main(argv: list[str] | None = None) -> int:
         res = bump_episode(
             series_dir=args.series_dir,
             episode=args.episode,
+            badge=args.badge,
             out_dir=args.out_dir,
             duration=args.duration,
             feed_test=args.feed_test,
