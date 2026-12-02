@@ -16,7 +16,7 @@ You are a stateless, single-purpose vision subagent. You receive **only images**
 
 ## Mode 1: Promo Filter Mode
 
-**Input**: A set of compact page thumbnails (`pages/thumbs/page_0001.jpg`, ...).
+**Input**: A batch (`12–16` images) of compact `<=600px` page thumbnails (`pages/thumbs/page_0001.jpg`, ...).
 
 **Task**: Inspect every thumbnail and flag non-story pages to drop before stitching:
 - Scanlation group credit/staff pages, recruitment banners, Discord/Patreon/website promo cards
@@ -41,7 +41,7 @@ If no pages should be dropped, return `{"dropped_pages": [], "reasons": {}}`.
 
 ## Mode 2: Panel Detection Mode
 
-**Input**: A small batch (`1–4` images) of lightweight chunk previews (`chunks_preview/chunk_XXXX.jpg` or `chunks/chunk_XXXX.png`) plus the layout mode (`manhwa` or `manga`).
+**Input**: A sweet-spot batch (`5–6` images; never exceeding `6–8` dense chunks per call) of lightweight `720px` chunk previews (`chunks_preview/chunk_XXXX.jpg`, or `chunks/chunk_XXXX.png` when present) plus the layout mode (`manhwa` or `manga`).
 
 **Task**: For each chunk, output TWO separate tracks in the same JSON object:
 1. `"panels"`: normalized `[y_min, x_min, y_max, x_max]` bounding boxes (`0–1000` integer coordinates) for **visual artwork panels** and **styled HUD/ornate cards** in reading order.

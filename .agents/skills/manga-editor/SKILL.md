@@ -40,8 +40,8 @@ Invoke scripts deterministically (`run_script` / `python .agents/skills/manga-ed
 | --- | --- | --- |
 | `init_series.py` | Scaffold `series/<slug>/` 3-tier memory | `--slug --title [--series-root]` |
 | `extract_pdf.py` | Unpack chapter PDF + <=600px thumbs | `--pdf --out-dir` |
-| `stitch_and_chunk.py` | Drop promo pages, stitch & slice previews | `--work-dir --mode --dropped-pages` |
-| `crop_and_prep_16x9.py` | Seam-aware union & raw panel crops | `--work-dir --detections --chapter-number --series-slug` |
+| `stitch_and_chunk.py` | Drop promo/blank chunks, write 720px previews + `chunks_meta.json` | `--work-dir --mode --dropped-pages` |
+| `crop_and_prep_16x9.py` | Crop directly from source pages, seam-union & validate | `--work-dir --detections --chapter-number --series-slug` |
 | `build_contact_sheets.py` | Build 4x4 curate / 3x2 story sheets | `--work-dir --preset [curate\|story]` |
 | `apply_curation.py` | Transfer gutter text & renumber panels | `--work-dir --curation` |
 | `validate_stage.py` | Validate JSON stages against Pydantic schemas | `--stage --file` |
@@ -64,14 +64,14 @@ New series: `python .agents/skills/manga-editor/scripts/init_series.py --slug <s
 ### Step 1: PDF Unpack & Promo Filter (`extract_pdf.py` + `@panel-cutter`)
 
 1. Run `python .agents/skills/manga-editor/scripts/extract_pdf.py --pdf "<input.pdf>" --out-dir "<work_dir>"`.
-2. Spawn `@panel-cutter` subagents (6–8 thumbs per call) in **Promo Filter Mode** on `pages/thumbs/*.jpg` to drop scanlation credits, Discord banners, and blank spacers.
+2. Spawn `@panel-cutter` subagents (`12–16` compact `<=600px` thumbs per call) in **Promo Filter Mode** on `pages/thumbs/*.jpg` to drop scanlation credits, Discord banners, and blank spacers.
 
 ### Step 2: Stitch, Detect, Seam-Union & Curate Panels
 
-1. Stitch kept pages (`manhwa` heals page breaks; `--mode manga` for RTL):
+1. Stitch kept pages (`manhwa` heals page breaks; `--mode manga` for RTL), automatically skip `>98.5%` blank spacer chunks with zero text/art, and write `chunks_preview/*.jpg` + `chunks_meta.json` (pass `--keep-full-chunks` only for debugging):
    `python .agents/skills/manga-editor/scripts/stitch_and_chunk.py --work-dir "<work_dir>" --mode manhwa --dropped-pages "<1,14>"`
-2. Fan out `@panel-cutter` in **Panel Detection Mode** on `chunks_preview/chunk_*.jpg` returning `panels` + verbatim `gutter_texts`; merge into `detections.json`.
-3. Crop raw panels (`panels/p_NNNN.png`):
+2. Fan out `@panel-cutter` in **Panel Detection Mode** (`5–6` `720px` preview chunks per subagent; never exceeding `6–8` dense chunks per call) on `chunks_preview/chunk_*.jpg` returning `panels` + verbatim `gutter_texts`; merge into `detections.json`.
+3. Crop raw panels (`panels/p_NNNN.png`) directly in memory from kept source pages:
    `python .agents/skills/manga-editor/scripts/crop_and_prep_16x9.py --work-dir "<work_dir>" --detections "<work_dir>/detections.json" --chapter-number <N> --series-slug "<slug>"`
 4. Build 4x4 curation sheets (`--preset curate`), curate via `@panel-cutter`, save `curation.json`, and run `apply_curation.py --work-dir "<work_dir>" --curation "<work_dir>/curation.json"`.
 

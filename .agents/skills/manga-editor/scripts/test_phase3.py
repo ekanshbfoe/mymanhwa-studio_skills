@@ -88,6 +88,8 @@ def test_manhwa_seam_union_gutters_and_curation(tmp: Path) -> None:
     assert res.returncode == 0, f"stitch_and_chunk failed: {res.stderr}"
     chunks_meta = json.loads((work_dir / "chunks_meta.json").read_text(encoding="utf-8"))
     assert len(chunks_meta["chunks"]) == 3  # [0..1100], [600..1700], [900..2000]
+    assert chunks_meta["keep_full_chunks"] is False
+    assert not list((work_dir / "chunks").glob("*.png")) if (work_dir / "chunks").exists() else True
 
     # Build detections testing:
     # - Panel A: [50..440] in chunk 1
@@ -261,6 +263,50 @@ def test_manga_reading_order(tmp: Path) -> None:
     ]
 
 
+def test_blank_chunk_filter_and_keep_full_chunks(tmp: Path) -> None:
+    """Verify blank spacer chunks (>98.5% solid white/black, zero text/art) are skipped while sparse text chunks survive."""
+    work_dir = tmp / "ch_0003_blank"
+    pdf_path = tmp / "blank_spacer.pdf"
+    doc = fitz.open()
+    # Page 1: Colored panel at top (~800px height at 144 DPI -> 800x1000)
+    p1 = doc.new_page(width=400, height=500)
+    p1.draw_rect(fitz.Rect(30, 30, 370, 460), color=(0, 0, 0), fill=(0.25, 0.55, 0.8), width=2)
+    # Pages 2-4: Huge solid white spacer (3000px tall -> produces an isolated 100% blank chunk!)
+    for _ in range(3):
+        doc.new_page(width=400, height=500)
+    # Page 5: Sparse white page with ONLY small black narration text (~99% white, but real text ink!)
+    p5 = doc.new_page(width=400, height=500)
+    p5.insert_text((90, 250), "SOMEONE ONCE SAID THIS.", fontsize=18, color=(0, 0, 0))
+    doc.save(pdf_path)
+    doc.close()
+
+    res = _run_cli("extract_pdf.py", ["--pdf", str(pdf_path), "--out-dir", str(work_dir), "--dpi", "144"])
+    assert res.returncode == 0, res.stderr
+
+    # Default run: skips blank spacer chunk AND omits chunks/*.png
+    res = _run_cli(
+        "stitch_and_chunk.py",
+        ["--work-dir", str(work_dir), "--mode", "manhwa", "--chunk-height", "1200", "--overlap", "200"],
+    )
+    assert res.returncode == 0, res.stderr
+    meta = json.loads((work_dir / "chunks_meta.json").read_text(encoding="utf-8"))
+    assert meta["skipped_blank_count"] >= 1, f"Expected >=1 blank chunk skipped, got {meta['skipped_blank_count']}"
+    assert not (work_dir / "chunks").exists() or not list((work_dir / "chunks").glob("*.png"))
+    # Verify the sparse text chunk on Page 5 was NOT dropped!
+    kept_pages = {p for c in meta["chunks"] for p in c["source_pages"]}
+    assert 5 in kept_pages, f"Sparse narration text page 5 must NOT be skipped! kept={kept_pages}"
+
+    # Debug flag --keep-full-chunks writes chunks/*.png when explicitly requested
+    res = _run_cli(
+        "stitch_and_chunk.py",
+        ["--work-dir", str(work_dir), "--mode", "manhwa", "--chunk-height", "1200", "--overlap", "200", "--keep-full-chunks"],
+    )
+    assert res.returncode == 0, res.stderr
+    meta_dbg = json.loads((work_dir / "chunks_meta.json").read_text(encoding="utf-8"))
+    assert meta_dbg["keep_full_chunks"] is True
+    assert len(list((work_dir / "chunks").glob("*.png"))) == len(meta_dbg["chunks"])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="test_phase3.py",
@@ -273,10 +319,11 @@ def main() -> int:
         tmp = Path(tmp_dir)
         test_manhwa_seam_union_gutters_and_curation(tmp)
         test_manga_reading_order(tmp)
+        test_blank_chunk_filter_and_keep_full_chunks(tmp)
 
     print(
         "ALL PHASE 3 TESTS PASSED: --help, seam overlap union, gutter-text dedup/attach, "
-        "4x4 contact sheets, curation text preservation, and manga RTL."
+        "4x4 contact sheets, blank-chunk filter + zero-temp-PNG, curation text preservation, and manga RTL."
     )
     return 0
 
