@@ -166,6 +166,195 @@ def _test_kaggle_token_fallback(tmp: Path) -> None:
             assert "KGAT_" not in str(exc)
 
 
+def _test_internal_phase_a_packaging(tmp: Path) -> None:
+    """Verify sync-assets staging, lossless WebP panel compression, cloud-to-cloud tar omission, and Drama3 cache flag."""
+    import tarfile
+
+    # 1. Stage shared assets tarball (SFX/BGM + watermark_e.png)
+    stage_dir = tmp / "shared_stage"
+    sa = prepare_kaggle_render_job.sync_shared_assets(out_dir=stage_dir, stage_only=True)
+    assert sa["status"] == "staged" and (stage_dir / "shared_assets.tar").is_file()
+    with tarfile.open(stage_dir / "shared_assets.tar") as t:
+        names = set(t.getnames())
+    assert "ASSETS_STAMP" in names and "assets/watermark_e.png" in names
+    assert any(n.startswith("shared_assets/") for n in names)
+
+    # 2. Build synthetic panels + storyboard + timeline and package with --voice-kernel & lossless WebP
+    ch_dir = tmp / "pkg_ch"
+    panels_dir = ch_dir / "panels"
+    panels_dir.mkdir(parents=True, exist_ok=True)
+    src_png = panels_dir / "p_0001.png"
+    im = Image.new("RGB", (800, 1200), (24, 38, 66))
+    d = ImageDraw.Draw(im)
+    d.ellipse((150, 200, 650, 700), fill=(220, 160, 90))
+    im.save(src_png, format="PNG")
+
+    pm = ch_dir / "panels.json"
+    pm.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "chapter_number": 1,
+                "chapter_id": "ch_0001",
+                "series_slug": "demo",
+                "panels": [
+                    {
+                        "panel_id": "p_0001",
+                        "order": 1,
+                        "chunk_or_page": 1,
+                        "bbox": [0, 0, 1000, 1000],
+                        "image_path": "panels/p_0001.png",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    sb = ch_dir / "storyboard.json"
+    sb.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "chapter_number": 1,
+                "chapter_id": "ch_0001",
+                "beats": [
+                    {
+                        "beat_id": "b_0001",
+                        "panel_ids": ["p_0001"],
+                        "narration": "यह कहानी काफी दिलचस्प है और यहीं से scene बदल जाता है।",
+                        "emotion": "calm",
+                        "voice": {"tone": "neutral", "pace": "normal", "intensity": 0.5},
+                        "preset": {"name": "hold", "params": {}},
+                        "transition_in": {"name": "cut", "duration": 0.0},
+                        "sfx": [],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    tl = ch_dir / "timeline.json"
+    tl.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "chapter_number": 1,
+                "chapter_id": "ch_0001",
+                "fps": 30,
+                "total_duration_ms": 2000,
+                "bgm_segments": [],
+                "beats": [
+                    {
+                        "beat_id": "b_0001",
+                        "start_ms": 0,
+                        "end_ms": 2000,
+                        "duration_s": 2.0,
+                        "audio_clip_path": "beats/b_0001.wav",
+                        "audio_duration_s": 1.7,
+                        "sfx_triggers": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_pkg = tmp / "render_pkg"
+    rc = prepare_kaggle_render_job.main(
+        [
+            "package",
+            "--panels-manifest", str(pm),
+            "--storyboard", str(sb),
+            "--timeline", str(tl),
+            "--out-dir", str(out_pkg),
+            "--voice-kernel", "oceanhave/demo-voice",
+            "--shared-assets-dataset", "oceanhave/manga-editor-shared-assets",
+            "--panel-codec", "webp",
+            "--num-chunks", "2",
+        ]
+    )
+    assert rc == 0
+    tar_path = out_pkg / "dataset" / "job.tar"
+    assert tar_path.is_file()
+    with tarfile.open(tar_path) as t:
+        t_names = set(t.getnames())
+        assert "panels/p_0001.webp" in t_names
+        assert "panels/p_0001.png" not in t_names
+        assert "voice.wav" not in t_names
+        assert not any(n.startswith("shared_assets/") for n in t_names)
+        # Bit-for-bit lossless WebP verification
+        webp_bytes = t.extractfile("panels/p_0001.webp").read()
+        import io as _io
+
+        dec = Image.open(_io.BytesIO(webp_bytes)).convert("RGB")
+        diff = int(np.abs(np.asarray(im, np.int16) - np.asarray(dec, np.int16)).max())
+        assert diff == 0, f"Expected bit-for-bit lossless WebP, got max diff={diff}"
+
+    c1_meta = json.loads((out_pkg / "scripts" / "chunk_1_of_2_meta.json").read_text(encoding="utf-8"))
+    j_meta = json.loads((out_pkg / "scripts" / "join_job_meta.json").read_text(encoding="utf-8"))
+    assert "oceanhave/manga-editor-shared-assets" in c1_meta["dataset_sources"]
+    assert c1_meta["kernel_sources"] == ["oceanhave/demo-voice"]
+    assert "oceanhave/demo-voice" in j_meta["kernel_sources"]
+    assert "oceanhave/manga-editor-render-c1" in j_meta["kernel_sources"]
+
+    # 3. Voice packager --cache-dataset attaches Drama 3 + voice cache dataset
+    v_pkg = tmp / "voice_pkg"
+    v_rc = prepare_kaggle_voice_job.main(
+        [
+            "package",
+            "--storyboard", str(sb),
+            "--out-dir", str(v_pkg),
+            "--kaggle-user", "oceanhave",
+            "--cache-dataset", "oceanhave/manga-editor-drama3-cache",
+        ]
+    )
+    assert v_rc == 0
+    v_meta = json.loads((v_pkg / "kernel-metadata.json").read_text(encoding="utf-8"))
+    assert "oceanhave/manga-editor-drama3-cache" in v_meta["dataset_sources"]
+
+    # 4. Offline phase5b_render_cpu end-to-end verification on lossless WebP job.tar + shared_assets.tar + voice.wav
+    import tarfile as _tarfile
+
+    shared_stage = tmp / "shared_stage_verify"
+    assert (
+        prepare_kaggle_render_job.main(["sync-assets", "--stage-only", "--out-dir", str(shared_stage)])
+        == 0
+    )
+    shared_tar = shared_stage / "shared_assets.tar"
+    assert shared_tar.is_file()
+
+    unpacked = tmp / "phase5b_unpacked"
+    unpacked.mkdir(parents=True, exist_ok=True)
+    with _tarfile.open(tar_path, "r:") as t:
+        t.extractall(unpacked, filter="data")
+    with _tarfile.open(shared_tar, "r:") as t:
+        t.extractall(unpacked, filter="data")
+    assert (unpacked / "panels" / "p_0001.webp").is_file()
+    assert (unpacked / "assets" / "watermark_e.png").is_file()
+
+    # Stage cloud-to-cloud voice.wav & timeline.json into unpacked dir (simulating Kaggle kernelDataSources copy)
+    ffmpeg, _ = assemble_episode._find_ffmpeg()
+    subprocess.run(
+        [ffmpeg, "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=2.0", "-ar", "24000", "-ac", "1", str(unpacked / "voice.wav")],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    shutil.copy2(tl, unpacked / "timeline.json")
+
+    render_out = tmp / "phase5b_out"
+    with patch.object(
+        sys,
+        "argv",
+        ["phase5b_render_cpu.py", "--job-dir", str(unpacked), "--out-dir", str(render_out), "--mode", "all"],
+    ):
+        assert phase5b_render_cpu.main() == 0
+    assert (render_out / "final.mp4").is_file()
+    assert (render_out / "final.mp4").stat().st_size > 10_000
+    assert (render_out / "render_report.json").is_file()
+
+
 def _test_episodes_and_mega_compilation(tmp: Path) -> None:
     ffmpeg, ffprobe = assemble_episode._find_ffmpeg()
     subprocess.run([sys.executable, str(SCRIPT_DIR / "assemble_episode.py"), "--help"], check=True, stdout=subprocess.DEVNULL)
@@ -279,6 +468,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="manga_phase8_") as td:
         tmp = Path(td)
         _test_kaggle_token_fallback(tmp)
+        _test_internal_phase_a_packaging(tmp)
         _test_episodes_and_mega_compilation(tmp)
     print("ALL PHASE 8 TESTS PASSED: top-right watermark, Ep1/Ep2/Mega single color-matched outro, CH 1-6 badge, timestamps, and Romcom theme.")
     return 0

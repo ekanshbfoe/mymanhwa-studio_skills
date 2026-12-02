@@ -47,7 +47,7 @@ Invoke scripts deterministically (`run_script` / `python .agents/skills/manga-ed
 | `validate_stage.py` | Validate JSON stages against Pydantic schemas | `--stage --file` |
 | `apply_memory_delta.py` | Update `series_bible.json` & 3-tier memory | `--series --delta` |
 | `prepare_kaggle_voice_job.py` | Package/guard/enqueue/verify Phase 5A TTS | `[package\|guard\|push\|enqueue\|status\|verify]` |
-| `prepare_kaggle_render_job.py` | Package 5-chunk CPU render + verify MP4 | `[package\|verify]` |
+| `prepare_kaggle_render_job.py` | Sync shared assets + package lossless WebP CPU render + verify MP4 | `[sync-assets\|package\|verify]` |
 | `assemble_episode.py` | Lossless merge + single color-matched outro + timestamps | `--series-dir --range --out [--episode] [--badge]` |
 | `qa_video.py` | Check 1080p, sync, LUFS, 6 frames & memory gate | `--video --timeline --series-dir --out-dir` |
 | `fetch_series_art.py` | 3-tier peak art lookup (AniList/web/local) | `--title --out-dir [--series-dir] [--panels-dir]` |
@@ -91,15 +91,16 @@ Run **directly in the main conversation** (no subagents):
 
 ### Step 4: Cloud Dual T4 Voiceover (`prepare_kaggle_voice_job.py`)
 
-1. Package `storyboard.json`: `python .agents/skills/manga-editor/scripts/prepare_kaggle_voice_job.py package --storyboard "<work_dir>/storyboard.json" --out-dir "<work_dir>/kaggle_pkg" --kaggle-user "<kaggle_user>"` (synthesizes `outro_signoff.wav` once if absent; supports `--hold-seconds 300` for two-way multi-chapter GPU batches via `enqueue` / `status`).
-2. Run `prepare_kaggle_voice_job.py guard` / `push` (`{}` from `GetKernelSessionStatus` = `QUEUED` — never push duplicate GPU jobs). Download `voice.wav`, `timeline.json`, `outro_signoff.wav`, and `report.json` into `<work_dir>/voice_out/` and run `verify`.
+1. Package `storyboard.json`: `python .agents/skills/manga-editor/scripts/prepare_kaggle_voice_job.py package --storyboard "<work_dir>/storyboard.json" --out-dir "<work_dir>/kaggle_pkg" --kaggle-user "<kaggle_user>"` (auto-attaches `<user>/manga-editor-drama3-cache` with Q5_K + `narrator_female.voice.gguf` + `outro_signoff.wav` when available, falling back to `/tmp` download; supports `--hold-seconds 300`).
+2. Run `prepare_kaggle_voice_job.py guard` / `push` (`{}` from `GetKernelSessionStatus` = `QUEUED` — never push duplicate GPU jobs). Download `timeline.json`, `outro_signoff.wav`, and `report.json` (plus optional `voice.wav`; always skip `beats/*.wav`) into `<work_dir>/voice_out/` and run `verify`.
 
 ### Step 5: Audio Mix & Clean Chapter Render (`prepare_kaggle_render_job.py`)
 
-1. Package panels, storyboard, timeline, `voice.wav`, `shared_assets/`, and [watermark_e.png](resources/assets/watermark_e.png):
-   `python .agents/skills/manga-editor/scripts/prepare_kaggle_render_job.py package --panels-manifest "<work_dir>/panels.json" --storyboard "<work_dir>/storyboard.json" --timeline "<work_dir>/voice_out/timeline.json" --voice-wav "<work_dir>/voice_out/voice.wav" --out-dir "<work_dir>/render_pkg" --kaggle-user "<kaggle_user>" --num-chunks 5`
-2. Fan out `chunk_1_of_5.py`..`chunk_5_of_5.py` on Kaggle CPU (`enableGpu=false`), then run `join_job.py` (`phase5b_render_cpu.py`: `-15 LUFS` audio master, top-right `え` watermark, **no outro baked in**).
-3. Save to `series/<slug>/chapters/ch_NNNN/chapter_clean.mp4` and run `prepare_kaggle_render_job.py verify --video ... --timeline ...`.
+1. One-time shared assets cache (0 GPU quota): `python .agents/skills/manga-editor/scripts/prepare_kaggle_render_job.py sync-assets --kaggle-user "<kaggle_user>"` uploads `shared_assets/{bgm,sfx}` + [watermark_e.png](resources/assets/watermark_e.png) to `<user>/manga-editor-shared-assets`.
+2. Package lossless WebP panels (`--panel-codec webp`) + storyboard with **cloud-to-cloud** voice/shared-asset handoff (`--voice-kernel <user>/<voice_slug>` + `<user>/manga-editor-shared-assets`, omitting `voice.wav` and `shared_assets/` from `job.tar`):
+   `python .agents/skills/manga-editor/scripts/prepare_kaggle_render_job.py package --panels-manifest "<work_dir>/panels.json" --storyboard "<work_dir>/storyboard.json" --timeline "<work_dir>/voice_out/timeline.json" --voice-kernel "<kaggle_user>/<voice_slug>" --out-dir "<work_dir>/render_pkg" --kaggle-user "<kaggle_user>" --num-chunks 5`
+3. Fan out `chunk_1_of_5.py`..`chunk_5_of_5.py` on Kaggle CPU (`enableGpu=false`), then run `join_job.py` (`phase5b_render_cpu.py`: `-15 LUFS` audio master, top-right `え` watermark, **no outro baked in**).
+4. Save to `series/<slug>/chapters/ch_NNNN/chapter_clean.mp4` and run `prepare_kaggle_render_job.py verify --video ... --timeline ...`.
 
 ### Step 5.5: Interactive Gate, Batch Mode & Episode Assembly (`assemble_episode.py`)
 
