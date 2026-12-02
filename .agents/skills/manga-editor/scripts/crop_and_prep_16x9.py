@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import difflib
 import json
 import math
@@ -15,6 +16,9 @@ from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+
+# Webtoon pages can be very tall strips
+Image.MAX_IMAGE_PIXELS = None
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -142,6 +146,31 @@ def _extract_chunk_detections(
     return panels_by_chunk, gutters_by_chunk
 
 
+def _trim_fade_y_bounds_from_crop(
+    crop: Image.Image,
+    gy1: int,
+    gy2: int,
+) -> tuple[int, int]:
+    """Trim uniform solid white/black fade margins on an already cropped box."""
+    arr = np.asarray(crop, dtype=np.uint8)
+    if arr.size == 0 or arr.shape[0] < 8:
+        return gy1, gy2
+
+    row_mean = arr.mean(axis=(1, 2))
+    row_std = arr.std(axis=(1, 2))
+    is_solid_fade = (row_std < 8.0) & ((row_mean >= 242.0) | (row_mean <= 18.0))
+    non_fade = np.flatnonzero(~is_solid_fade)
+    if len(non_fade) == 0:
+        return gy1, gy2
+
+    ty1 = int(non_fade[0])
+    ty2 = int(non_fade[-1]) + 1
+    orig_h = gy2 - gy1
+    if (ty2 - ty1) < max(8, round(orig_h * 0.25)):
+        return gy1, gy2
+    return gy1 + ty1, gy1 + ty2
+
+
 def _trim_fade_y_bounds(
     chunk_img: Image.Image,
     lx1: int,
@@ -152,24 +181,7 @@ def _trim_fade_y_bounds(
 ) -> tuple[int, int]:
     """Trim uniform solid white/black fade margins for vertical overlap calculation."""
     crop = chunk_img.crop((lx1, ly1, lx2, ly2))
-    arr = np.asarray(crop, dtype=np.uint8)
-    if arr.size == 0 or arr.shape[0] < 8:
-        return y_offset + ly1, y_offset + ly2
-
-    row_mean = arr.mean(axis=(1, 2))
-    row_std = arr.std(axis=(1, 2))
-    is_solid_fade = (row_std < 8.0) & ((row_mean >= 242.0) | (row_mean <= 18.0))
-    non_fade = np.flatnonzero(~is_solid_fade)
-    if len(non_fade) == 0:
-        return y_offset + ly1, y_offset + ly2
-
-    ty1 = int(non_fade[0])
-    ty2 = int(non_fade[-1]) + 1
-    # Guard: keep at least 25% of original height if mostly fade
-    orig_h = ly2 - ly1
-    if (ty2 - ty1) < max(8, round(orig_h * 0.25)):
-        return y_offset + ly1, y_offset + ly2
-    return y_offset + ly1 + ty1, y_offset + ly1 + ty2
+    return _trim_fade_y_bounds_from_crop(crop, y_offset + ly1, y_offset + ly2)
 
 
 def _box_metrics(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> tuple[float, float]:
@@ -337,6 +349,137 @@ def _owning_page(gy1: int, gy2: int, page_spans: list[dict[str, Any]]) -> int:
     return best_page
 
 
+class _PageStripReader:
+    """Bounded-memory direct cropper over kept source pages (eliminates ~180 MB intermediate chunks/*.png)."""
+
+    def __init__(
+        self,
+        work_dir: Path,
+        mode: str,
+        page_spans: list[dict[str, Any]],
+        chunk_list: list[dict[str, Any]],
+        max_cached_pages: int = 6,
+    ) -> None:
+        self.work_dir = work_dir
+        self.mode = mode
+        self.page_spans = page_spans
+        self.chunk_list = chunk_list
+        self.max_cached_pages = max_cached_pages
+        self._page_cache: OrderedDict[int, Image.Image] = OrderedDict()
+        self._chunk_images: dict[str, Image.Image] = {}
+
+        # Resolve page_number -> image_path via page_spans, pages_meta.json fallback, or standard naming
+        self.page_paths: dict[int, Path] = {}
+        pages_meta_path = work_dir / "pages_meta.json"
+        meta_map: dict[int, str] = {}
+        if pages_meta_path.is_file():
+            pm = json.loads(pages_meta_path.read_text(encoding="utf-8-sig"))
+            for p in pm.get("pages", []):
+                meta_map[int(p["page_number"])] = str(p["image_path"])
+
+        for span in page_spans:
+            pnum = int(span["page_number"])
+            rel = span.get("image_path") or meta_map.get(pnum) or f"pages/page_{pnum:04d}.png"
+            cand = work_dir / rel
+            if cand.is_file():
+                self.page_paths[pnum] = cand
+
+        self._spans_by_page = {int(s["page_number"]): s for s in page_spans}
+        self.has_all_source_pages = bool(page_spans) and len(self.page_paths) == len(self._spans_by_page)
+
+    def _get_page_img(self, page_num: int) -> Image.Image:
+        if page_num in self._page_cache:
+            self._page_cache.move_to_end(page_num)
+            return self._page_cache[page_num]
+
+        span = self._spans_by_page[page_num]
+        img = Image.open(self.page_paths[page_num]).convert("RGB")
+        tw, th = int(span["width"]), int(span["height"])
+        if img.size != (tw, th):
+            img = img.resize((tw, th), Image.Resampling.LANCZOS)
+        self._page_cache[page_num] = img
+        while len(self._page_cache) > self.max_cached_pages:
+            _, evicted = self._page_cache.popitem(last=False)
+            evicted.close()
+        return img
+
+    def _get_chunk_img(self, chunk: dict[str, Any]) -> Image.Image:
+        cid = chunk["chunk_id"]
+        if cid not in self._chunk_images:
+            rel = chunk.get("image_path") or f"chunks/{cid}.png"
+            p = self.work_dir / rel
+            if not p.is_file():
+                raise FileNotFoundError(
+                    f"Neither source page images nor intermediate chunk {p} exist in {self.work_dir}"
+                )
+            self._chunk_images[cid] = Image.open(p).convert("RGB")
+        return self._chunk_images[cid]
+
+    def crop_global_box(
+        self,
+        global_xyxy: tuple[int, int, int, int],
+        fallback_chunk: dict[str, Any],
+    ) -> Image.Image:
+        """Crop a global box directly from resized source pages (or chunk PNG fallback)."""
+        gx1, gy1, gx2, gy2 = global_xyxy
+
+        if self.has_all_source_pages:
+            if self.mode == "manga":
+                pnum = int(fallback_chunk["page_number"])
+                return self._get_page_img(pnum).crop((gx1, gy1, gx2, gy2))
+
+            overlapping = [
+                span for span in self.page_spans if int(span["y_end"]) > gy1 and int(span["y_start"]) < gy2
+            ]
+            if len(overlapping) == 1:
+                span = overlapping[0]
+                p_img = self._get_page_img(int(span["page_number"]))
+                y0 = int(span["y_start"])
+                return p_img.crop((gx1, gy1 - y0, gx2, gy2 - y0))
+
+            out = Image.new("RGB", (gx2 - gx1, gy2 - gy1))
+            for span in sorted(overlapping, key=lambda s: int(s["y_start"])):
+                sy0 = max(gy1, int(span["y_start"]))
+                sy1 = min(gy2, int(span["y_end"]))
+                if sy1 <= sy0:
+                    continue
+                p_img = self._get_page_img(int(span["page_number"]))
+                y0 = int(span["y_start"])
+                band = p_img.crop((gx1, sy0 - y0, gx2, sy1 - y0))
+                out.paste(band, (0, sy0 - gy1))
+            return out
+
+        # Fallback: read from chunks/*.png when source pages are missing
+        if self.mode == "manga":
+            return self._get_chunk_img(fallback_chunk).crop((gx1, gy1, gx2, gy2))
+
+        for c in self.chunk_list:
+            cy0 = int(c["y_offset"])
+            cy1 = cy0 + int(c["height"])
+            if cy0 <= gy1 and gy2 <= cy1:
+                return self._get_chunk_img(c).crop((gx1, gy1 - cy0, gx2, gy2 - cy0))
+
+        out = Image.new("RGB", (gx2 - gx1, gy2 - gy1))
+        for c in sorted(self.chunk_list, key=lambda x: int(x["y_offset"])):
+            cy0 = int(c["y_offset"])
+            cy1 = cy0 + int(c["height"])
+            band_y0 = max(gy1, cy0)
+            band_y1 = min(gy2, cy1)
+            if band_y1 <= band_y0:
+                continue
+            band = self._get_chunk_img(c).crop((gx1, band_y0 - cy0, gx2, band_y1 - cy0))
+            out.paste(band, (0, band_y0 - gy1))
+        return out
+
+    def close(self) -> None:
+        for img in self._page_cache.values():
+            img.close()
+        self._page_cache.clear()
+        for img in self._chunk_images.values():
+            img.close()
+        self._chunk_images.clear()
+
+
 def _crop_global_box(
     global_xyxy: tuple[int, int, int, int],
     mode: str,
@@ -345,7 +488,7 @@ def _crop_global_box(
     work_dir: Path,
     fallback_chunk: dict[str, Any],
 ) -> Image.Image:
-    """Crop a global box cleanly, stitching across chunks if a unioned box spans >1 chunk."""
+    """Legacy wrapper for chunk-based cropping."""
     gx1, gy1, gx2, gy2 = global_xyxy
 
     def _get_chunk_img(chunk: dict[str, Any]) -> Image.Image:
@@ -355,18 +498,14 @@ def _crop_global_box(
         return chunk_images[cid]
 
     if mode == "manga":
-        c_img = _get_chunk_img(fallback_chunk)
-        return c_img.crop((gx1, gy1, gx2, gy2))
+        return _get_chunk_img(fallback_chunk).crop((gx1, gy1, gx2, gy2))
 
-    # Fast path: single chunk completely encloses [gy1, gy2]
     for c in chunk_list:
         cy0 = int(c["y_offset"])
         cy1 = cy0 + int(c["height"])
         if cy0 <= gy1 and gy2 <= cy1:
-            c_img = _get_chunk_img(c)
-            return c_img.crop((gx1, gy1 - cy0, gx2, gy2 - cy0))
+            return _get_chunk_img(c).crop((gx1, gy1 - cy0, gx2, gy2 - cy0))
 
-    # Multi-chunk stitch path for >chunk_height unioned splashes
     out = Image.new("RGB", (gx2 - gx1, gy2 - gy1))
     for c in sorted(chunk_list, key=lambda x: int(x["y_offset"])):
         cy0 = int(c["y_offset"])
@@ -375,8 +514,7 @@ def _crop_global_box(
         band_y1 = min(gy2, cy1)
         if band_y1 <= band_y0:
             continue
-        c_img = _get_chunk_img(c)
-        band = c_img.crop((gx1, band_y0 - cy0, gx2, band_y1 - cy0))
+        band = _get_chunk_img(c).crop((gx1, band_y0 - cy0, gx2, band_y1 - cy0))
         out.paste(band, (0, band_y0 - gy1))
     return out
 
@@ -457,6 +595,8 @@ def crop_and_prep(
 ) -> dict[str, Any]:
     """Map detections with seam overlap union, preserve gutter texts, crop raw panels, and validate."""
     chunks_meta_path = work_dir / "chunks_meta.json"
+    if not chunks_meta_path.is_file() and (work_dir / "chunks.json").is_file():
+        chunks_meta_path = work_dir / "chunks.json"
     if not chunks_meta_path.is_file():
         raise FileNotFoundError(f"chunks_meta.json not found in {work_dir}; run stitch_and_chunk.py first")
     if not detections_path.is_file():
@@ -471,7 +611,7 @@ def crop_and_prep(
     num_chunks = len(chunk_list)
     page_spans = chunks_meta["page_spans"]
 
-    chunk_images: dict[str, Image.Image] = {}
+    reader = _PageStripReader(work_dir, mode, page_spans, chunk_list)
     candidates: list[dict[str, Any]] = []
     gutter_items: list[dict[str, Any]] = []
 
@@ -484,8 +624,6 @@ def crop_and_prep(
             y_off = int(chunk["y_offset"])
 
             boxes = panels_by_chunk.get(cid, [])
-            if boxes and cid not in chunk_images:
-                chunk_images[cid] = Image.open(work_dir / chunk["image_path"]).convert("RGB")
 
             for item in boxes:
                 y_min, x_min, y_max, x_max = item["bbox"]
@@ -502,15 +640,16 @@ def crop_and_prep(
                 if (lx2 - lx1) < MIN_PANEL_DIM_PX or (ly2 - ly1) < MIN_PANEL_DIM_PX:
                     continue
 
+                gx1, gy1, gx2, gy2 = lx1, y_off + ly1, lx2, y_off + ly2
                 top_clipped = mode == "manhwa" and c_idx > 1 and y_min_c <= 15
                 bot_clipped = mode == "manhwa" and c_idx < num_chunks and y_max_c >= 985
-                trim_span = (
-                    _trim_fade_y_bounds(chunk_images[cid], lx1, ly1, lx2, ly2, y_off)
-                    if mode == "manhwa"
-                    else (y_off + ly1, y_off + ly2)
-                )
+                if mode == "manhwa":
+                    probe_crop = reader.crop_global_box((gx1, gy1, gx2, gy2), chunk)
+                    trim_span = _trim_fade_y_bounds_from_crop(probe_crop, gy1, gy2)
+                    probe_crop.close()
+                else:
+                    trim_span = (gy1, gy2)
 
-                gx1, gy1, gx2, gy2 = lx1, y_off + ly1, lx2, y_off + ly2
                 page_num = (
                     int(chunk["page_number"])
                     if mode == "manga"
@@ -571,14 +710,7 @@ def crop_and_prep(
         manifest_panels: list[dict[str, Any]] = []
         for order_idx, cand in enumerate(ordered, start=1):
             gx1, gy1, gx2, gy2 = cand["global_xyxy"]
-            panel_crop = _crop_global_box(
-                (gx1, gy1, gx2, gy2),
-                mode,
-                chunk_list,
-                chunk_images,
-                work_dir,
-                cand["chunk"],
-            )
+            panel_crop = reader.crop_global_box((gx1, gy1, gx2, gy2), cand["chunk"])
 
             pid = f"p_{order_idx:04d}"
             raw_rel = f"panels/{pid}.png"
@@ -613,9 +745,9 @@ def crop_and_prep(
                     "gutter_text_after": cand.get("gutter_text_after", []),
                 }
             )
+            panel_crop.close()
     finally:
-        for img in chunk_images.values():
-            img.close()
+        reader.close()
 
     manifest = {
         "schema_version": 1,

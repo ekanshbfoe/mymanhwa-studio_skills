@@ -9,10 +9,35 @@ import statistics
 import sys
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 
 # Webtoon PDF strips at 200 DPI routinely exceed Pillow's default 89M-pixel warning limit.
 Image.MAX_IMAGE_PIXELS = None
+
+
+def _is_blank_spacer_chunk(
+    chunk_img: Image.Image,
+    uniform_threshold: float = 0.985,
+) -> tuple[bool, str]:
+    """Return (is_blank, reason) for >98.5% solid white/black spacer chunks with zero text/art."""
+    arr = np.asarray(chunk_img.convert("RGB") if chunk_img.mode != "RGB" else chunk_img)
+    if arr.size == 0:
+        return True, "empty"
+    white_frac = float(np.all(arr >= 242, axis=2).mean())
+    black_frac = float(np.all(arr <= 15, axis=2).mean())
+    dom_frac = max(white_frac, black_frac)
+    if dom_frac <= uniform_threshold:
+        return False, ""
+
+    # Safety guard: preserve sparse standalone gutter text/thin panel frames even on >98.5% blank pages.
+    bg_val = 255 if white_frac >= black_frac else 0
+    ink_mask = np.max(np.abs(arr.astype(np.int16) - bg_val), axis=2) > 35
+    ink_rows = int(ink_mask.any(axis=1).sum())
+    if ink_rows >= 8:
+        return False, ""
+    kind = "white" if white_frac >= black_frac else "black"
+    return True, f"blank_{kind}_{dom_frac * 100:.2f}%"
 
 
 def parse_dropped_pages(raw: str | None) -> list[int]:
@@ -89,8 +114,10 @@ def stitch_and_chunk(
     target_width: int | None = None,
     preview_width: int = 720,
     preview_quality: int = 82,
+    keep_full_chunks: bool = False,
+    blank_threshold: float = 0.985,
 ) -> dict:
-    """Filter promo pages and produce chunks/*.png, chunks_preview/*.jpg, and chunks_meta.json."""
+    """Filter promo/blank chunks and produce chunks_preview/*.jpg + chunks_meta.json (plus optional chunks/*.png)."""
     meta_path = work_dir / "pages_meta.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"pages_meta.json not found in {work_dir}; run extract_pdf.py first")
@@ -105,41 +132,56 @@ def stitch_and_chunk(
 
     chunks_dir = work_dir / "chunks"
     previews_dir = work_dir / "chunks_preview"
-    chunks_dir.mkdir(parents=True, exist_ok=True)
+    if chunks_dir.exists():
+        for old in chunks_dir.glob("chunk_*.png"):
+            old.unlink()
+    if keep_full_chunks:
+        chunks_dir.mkdir(parents=True, exist_ok=True)
+    elif chunks_dir.is_dir() and not any(chunks_dir.iterdir()):
+        chunks_dir.rmdir()
     previews_dir.mkdir(parents=True, exist_ok=True)
-    for old in chunks_dir.glob("chunk_*.png"):
-        old.unlink()
     for old in previews_dir.glob("chunk_*.jpg"):
         old.unlink()
 
     chunks: list[dict] = []
+    skipped_blank_chunks: list[dict] = []
     page_spans: list[dict] = []
 
     if mode == "manga":
-        for idx, p in enumerate(kept, start=1):
+        idx = 0
+        for p in kept:
             src = work_dir / p["image_path"]
+            page_num = int(p["page_number"])
             with Image.open(src) as img:
                 rgb = img.convert("RGB")
-                chunk_rel = f"chunks/chunk_{idx:04d}.png"
+                w, h = rgb.size
+                page_spans.append(
+                    {
+                        "page_number": page_num,
+                        "image_path": p["image_path"],
+                        "y_start": 0,
+                        "y_end": h,
+                        "width": w,
+                        "height": h,
+                    }
+                )
+                is_blank, blank_reason = _is_blank_spacer_chunk(rgb, uniform_threshold=blank_threshold)
+                if is_blank:
+                    skipped_blank_chunks.append(
+                        {"page_number": page_num, "y_offset": 0, "height": h, "reason": blank_reason}
+                    )
+                    continue
+                idx += 1
+                chunk_rel = f"chunks/chunk_{idx:04d}.png" if keep_full_chunks else None
                 preview_rel = f"chunks_preview/chunk_{idx:04d}.jpg"
-                rgb.save(work_dir / chunk_rel, format="PNG")
+                if keep_full_chunks and chunk_rel:
+                    rgb.save(work_dir / chunk_rel, format="PNG")
                 pw, ph = _save_preview_jpeg(
                     rgb,
                     work_dir / preview_rel,
                     preview_width=preview_width,
                     quality=preview_quality,
                 )
-                w, h = rgb.size
-            page_num = int(p["page_number"])
-            page_spans.append(
-                {
-                    "page_number": page_num,
-                    "y_start": 0,
-                    "y_end": h,
-                    "width": w,
-                    "height": h,
-                }
-            )
             chunks.append(
                 {
                     "chunk_id": f"chunk_{idx:04d}",
@@ -179,6 +221,7 @@ def stitch_and_chunk(
             page_spans.append(
                 {
                     "page_number": page_num,
+                    "image_path": p["image_path"],
                     "y_start": y_start,
                     "y_end": total_height,
                     "width": img.width,
@@ -193,17 +236,28 @@ def stitch_and_chunk(
             img.close()
 
         windows = _compute_chunk_windows(total_height, chunk_height, overlap)
-        for idx, (y0, y1) in enumerate(windows, start=1):
+        idx = 0
+        for win_idx, (y0, y1) in enumerate(windows, start=1):
             chunk_img = strip.crop((0, y0, norm_width, y1))
-            chunk_rel = f"chunks/chunk_{idx:04d}.png"
+            is_blank, blank_reason = _is_blank_spacer_chunk(chunk_img, uniform_threshold=blank_threshold)
+            if is_blank:
+                skipped_blank_chunks.append(
+                    {"window_index": win_idx, "y_offset": y0, "height": y1 - y0, "reason": blank_reason}
+                )
+                chunk_img.close()
+                continue
+            idx += 1
+            chunk_rel = f"chunks/chunk_{idx:04d}.png" if keep_full_chunks else None
             preview_rel = f"chunks_preview/chunk_{idx:04d}.jpg"
-            chunk_img.save(work_dir / chunk_rel, format="PNG")
+            if keep_full_chunks and chunk_rel:
+                chunk_img.save(work_dir / chunk_rel, format="PNG")
             pw, ph = _save_preview_jpeg(
                 chunk_img,
                 work_dir / preview_rel,
                 preview_width=preview_width,
                 quality=preview_quality,
             )
+            chunk_img.close()
             src_pages = [
                 span["page_number"]
                 for span in page_spans
@@ -229,12 +283,19 @@ def stitch_and_chunk(
     else:
         raise ValueError(f"Unsupported mode {mode!r}; expected 'manhwa' or 'manga'")
 
+    if not chunks:
+        raise ValueError("All chunks were filtered out as blank spacers; check input pages or --blank-threshold")
+
     out_meta = {
         "schema_version": 1,
         "mode": mode,
         "source_pdf": pages_meta.get("source_pdf", ""),
         "dropped_pages": dropped,
         "kept_pages": [int(p["page_number"]) for p in kept],
+        "keep_full_chunks": keep_full_chunks,
+        "blank_threshold": blank_threshold,
+        "skipped_blank_count": len(skipped_blank_chunks),
+        "skipped_blank_chunks": skipped_blank_chunks,
         "strip_width": strip_width,
         "strip_height": strip_height,
         "chunk_height": chunk_height if mode == "manhwa" else None,
@@ -287,6 +348,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=82,
         help="JPEG quality for chunks_preview/*.jpg (default: 82).",
     )
+    parser.add_argument(
+        "--keep-full-chunks",
+        action="store_true",
+        help="Also write intermediate full-resolution chunks/*.png for debugging (default: omit to save ~180 MB).",
+    )
+    parser.add_argument(
+        "--blank-threshold",
+        type=float,
+        default=0.985,
+        help="Skip uniform solid white/black spacer chunks above this fraction with zero text/art (default: 0.985).",
+    )
     return parser
 
 
@@ -304,6 +376,8 @@ def main(argv: list[str] | None = None) -> int:
             target_width=args.target_width,
             preview_width=args.preview_width,
             preview_quality=args.preview_quality,
+            keep_full_chunks=args.keep_full_chunks,
+            blank_threshold=args.blank_threshold,
         )
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -311,7 +385,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"OK: Prepared {len(meta['chunks'])} chunks ({meta['mode']} mode, "
-        f"dropped pages={meta['dropped_pages']}) in {args.work_dir}"
+        f"dropped pages={meta['dropped_pages']}, skipped_blank_chunks={meta['skipped_blank_count']}, "
+        f"keep_full_chunks={meta['keep_full_chunks']}) in {args.work_dir}"
     )
     return 0
 
