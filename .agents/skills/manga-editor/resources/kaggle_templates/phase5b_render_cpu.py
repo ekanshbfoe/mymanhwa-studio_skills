@@ -87,36 +87,95 @@ def find_ffmpeg() -> tuple[str, str]:
     return ffmpeg, ffprobe or ""
 
 
+def _find_input_file(name: str, job_dir: Path) -> Path | None:
+    cand = job_dir / name
+    if cand.is_file():
+        return cand
+    if os.path.isdir("/kaggle/input"):
+        matches = sorted(glob.glob(f"/kaggle/input/**/{name}", recursive=True))
+        if matches and Path(matches[0]).is_file():
+            return Path(matches[0])
+    return None
+
+
+def _resolve_shared_audio_file(rel: str, job_dir: Path) -> Path | None:
+    clean = rel.replace("\\", "/").lstrip("/")
+    stripped = clean.removeprefix("shared_assets/")
+    shared_root = Path("/tmp/phase5b_shared") if os.path.isdir("/tmp") else (job_dir / "_shared")
+    for base in (job_dir, job_dir / "shared_assets", shared_root, shared_root / "shared_assets"):
+        for sub in (clean, stripped):
+            p = base / sub
+            if p.is_file():
+                return p
+    if os.path.isdir("/kaggle/input"):
+        for root_str in glob.glob("/kaggle/input/*"):
+            root = Path(root_str)
+            for sub in (clean, stripped, f"shared_assets/{stripped}"):
+                p = root / sub
+                if p.is_file():
+                    return p
+        # Fallback match by basename/tail inside /kaggle/input/**
+        tail = Path(stripped).name
+        matches = sorted(glob.glob(f"/kaggle/input/**/{tail}", recursive=True))
+        if matches and Path(matches[0]).is_file():
+            return Path(matches[0])
+    return None
+
+
 def unpack_or_locate_job(job_dir: Path | None = None) -> Path:
-    """Resolve unpacked job directory from local path, /kaggle/input/**/STAMP, or job.tar."""
+    """Resolve unpacked job, cloud-to-cloud shared_assets.tar, and cloud voice kernel inputs."""
     if job_dir and job_dir.is_dir():
-        return job_dir
-
-    target = Path("/tmp/phase5b_job") if os.path.isdir("/tmp") else Path("./render_job_unpacked")
-    if (target / "storyboard.json").is_file() and (
-        not EXPECTED_STAMP or ((target / "STAMP").is_file() and (target / "STAMP").read_text().strip() == EXPECTED_STAMP)
-    ):
-        return target
-
-    stamp_matches = sorted(glob.glob("/kaggle/input/**/STAMP", recursive=True))
-    tar_matches = sorted(glob.glob("/kaggle/input/**/job.tar*", recursive=True))
-    if not stamp_matches and not tar_matches:
-        raise FileNotFoundError("Render job not found in /kaggle/input/** (expected STAMP or job.tar)")
-
-    if stamp_matches:
-        target = Path(stamp_matches[0]).parent
+        target = job_dir
     else:
-        target.mkdir(parents=True, exist_ok=True)
-        tar_path = tar_matches[0]
-        mode = "r:gz" if tar_path.endswith(".gz") else "r:"
-        with tarfile.open(tar_path, mode) as tar:
-            tar.extractall(target, filter="data")
+        target = Path("/tmp/phase5b_job") if os.path.isdir("/tmp") else Path("./render_job_unpacked")
+        already = (target / "storyboard.json").is_file() and (
+            not EXPECTED_STAMP or ((target / "STAMP").is_file() and (target / "STAMP").read_text().strip() == EXPECTED_STAMP)
+        )
+        if not already:
+            stamp_matches = sorted(glob.glob("/kaggle/input/**/STAMP", recursive=True))
+            # Prefer job.tar's STAMP over shared-assets ASSETS_STAMP
+            job_stamps = [s for s in stamp_matches if (Path(s).parent / "storyboard.json").is_file()]
+            tar_matches = sorted(glob.glob("/kaggle/input/**/job.tar*", recursive=True))
+            if not job_stamps and not tar_matches:
+                raise FileNotFoundError("Render job not found in /kaggle/input/** (expected STAMP+storyboard or job.tar)")
 
-    if EXPECTED_STAMP:
-        found = (target / "STAMP").read_text(encoding="utf-8").strip() if (target / "STAMP").is_file() else ""
-        if found != EXPECTED_STAMP:
-            log(f"stale render job stamp: found={found!r}, expected={EXPECTED_STAMP!r}")
-            sys.exit(3)
+            if job_stamps:
+                target = Path(job_stamps[0]).parent
+            else:
+                target.mkdir(parents=True, exist_ok=True)
+                tar_path = tar_matches[0]
+                mode = "r:gz" if tar_path.endswith(".gz") else "r:"
+                with tarfile.open(tar_path, mode) as tar:
+                    tar.extractall(target, filter="data")
+
+            if EXPECTED_STAMP:
+                found = (target / "STAMP").read_text(encoding="utf-8").strip() if (target / "STAMP").is_file() else ""
+                if found != EXPECTED_STAMP:
+                    log(f"stale render job stamp: found={found!r}, expected={EXPECTED_STAMP!r}")
+                    sys.exit(3)
+
+    # Extract cached shared_assets.tar once if attached via oceanhave/manga-editor-shared-assets
+    if os.path.isdir("/kaggle/input"):
+        shared_tars = sorted(glob.glob("/kaggle/input/**/shared_assets.tar*", recursive=True))
+        shared_root = Path("/tmp/phase5b_shared") if os.path.isdir("/tmp") else (target / "_shared")
+        if shared_tars and not (shared_root / "ASSETS_STAMP").is_file():
+            shared_root.mkdir(parents=True, exist_ok=True)
+            mode = "r:gz" if shared_tars[0].endswith(".gz") else "r:"
+            with tarfile.open(shared_tars[0], mode) as tar:
+                tar.extractall(shared_root, filter="data")
+            log(f"extracted cached shared_assets from {shared_tars[0]}")
+
+        # Cloud-to-cloud handoff: ensure voice.wav & timeline.json exist in target when attached via kernelDataSources
+        for needed in ("voice.wav", "timeline.json"):
+            dst = target / needed
+            if not dst.is_file():
+                src = _find_input_file(needed, target)
+                if src is not None:
+                    try:
+                        dst.symlink_to(src)
+                    except OSError:
+                        shutil.copy2(src, dst)
+                    log(f"cloud-to-cloud linked {needed} <- {src}")
     return target
 
 
@@ -135,10 +194,8 @@ def _merge_continuous_bgm_segments(segments: list[dict], total_ms: int, job_dir:
     merged: list[dict] = []
     for seg in segments:
         rel = seg["file_path"]
-        cand = job_dir / rel
-        if not cand.is_file():
-            cand = job_dir / "shared_assets" / rel.removeprefix("shared_assets/")
-        resolved = str(cand) if cand.is_file() else ""
+        cand = _resolve_shared_audio_file(rel, job_dir)
+        resolved = str(cand) if cand and cand.is_file() else ""
         if not resolved:
             continue
         start_ms = max(0, int(seg["start_ms"]))
@@ -226,10 +283,8 @@ def _build_sfx_bus(
     valid: list[tuple[dict, Path]] = []
     for trig in triggers:
         rel = trig["file_path"]
-        cand = job_dir / rel
-        if not cand.is_file():
-            cand = job_dir / "shared_assets" / rel.removeprefix("shared_assets/")
-        if cand.is_file():
+        cand = _resolve_shared_audio_file(rel, job_dir)
+        if cand and cand.is_file():
             valid.append((trig, cand))
 
     if not valid:
@@ -799,8 +854,11 @@ def _init_worker(ctx: dict) -> None:
 
 def _load_watermark(job_dir: Path) -> Image.Image | None:
     """Locate bundled transparent top-right 'え' watermark PNG (zero system font dependency)."""
+    shared_root = Path("/tmp/phase5b_shared") if os.path.isdir("/tmp") else (job_dir / "_shared")
     candidates = [
         job_dir / "assets" / "watermark_e.png",
+        shared_root / "assets" / "watermark_e.png",
+        shared_root / "watermark_e.png",
         Path(__file__).resolve().parents[1] / "assets" / "watermark_e.png",
     ]
     if os.path.isdir("/kaggle/input"):
