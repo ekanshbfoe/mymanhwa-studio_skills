@@ -1459,7 +1459,9 @@ async def run_pipeline() -> None:
         log_step("whisper_ready", model="large-v3", gpus=gpu_count)
         runner = Drama3Runner(quant=DEFAULT_QUANT)
         await runner.start()
-        log_step("drama3_ready", quant=DEFAULT_QUANT, model_source=runner.model_source, sample_rate=runner.sample_rate)
+        REPORT["model_source"] = runner.model_source
+        REPORT["cache_hit"] = runner.model_source == "attached_dataset"
+        log_step("drama3_ready", quant=DEFAULT_QUANT, model_source=runner.model_source, cache_hit=REPORT["cache_hit"], sample_rate=runner.sample_rate)
         voice_path = await ensure_female_voice(runner, asr, tmp_dir)
 
     await ensure_outro_signoff_wav(runner, voice_path, tmp_dir)

@@ -120,6 +120,23 @@ def _kaggle_post(service: str, method: str, body: dict, token: str) -> dict:
         return json.loads(resp.read().decode("utf-8") or "{}")
 
 
+def dataset_exists(dataset_ref: str, token: str) -> bool:
+    """Return True if `<owner>/<slug>` dataset is accessible via Kaggle API."""
+    if not dataset_ref or "/" not in dataset_ref:
+        return False
+    owner, slug = dataset_ref.split("/", 1)
+    try:
+        res = _kaggle_post(
+            "datasets.DatasetApiService",
+            "GetDataset",
+            {"ownerSlug": owner, "datasetSlug": slug},
+            token,
+        )
+        return bool(res) and not res.get("error")
+    except Exception:
+        return False
+
+
 def get_kernel_session_status(user: str, kernel_slug: str, token: str) -> tuple[str, dict]:
     """Return (normalized_status, raw_payload); HTTP 404 yields ('NONE', {})."""
     try:
@@ -177,6 +194,11 @@ def cmd_push(args: argparse.Namespace) -> int:
         _kaggle_post("kernels.KernelsApiService", "DeleteKernel", {"userName": user, "kernelSlug": slug_only}, token)
         time.sleep(2)
 
+    ds_sources = list(meta.get("dataset_sources", []))
+    cache_ds = (meta.get("cache_dataset") or "").strip()
+    if cache_ds and cache_ds not in ds_sources and dataset_exists(cache_ds, token):
+        ds_sources.append(cache_ds)
+
     payload = {
         "slug": full_slug,
         "newTitle": meta.get("title", slug_only),
@@ -188,7 +210,7 @@ def cmd_push(args: argparse.Namespace) -> int:
         "enableTpu": bool(meta.get("enable_tpu", False)),
         "dockerImagePinningType": None,
         "enableInternet": bool(meta.get("enable_internet", True)),
-        "datasetDataSources": list(meta.get("dataset_sources", [])),
+        "datasetDataSources": ds_sources,
         "kernelDataSources": [],
         "competitionDataSources": [],
         "modelDataSources": [],
@@ -268,7 +290,22 @@ def cmd_package(args: argparse.Namespace) -> int:
     job_script.write_text(rendered, encoding="utf-8")
     (out_dir / "storyboard.json").write_text(json.dumps(sb_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    datasets = list(args.dataset_sources or ["oceanhave/jumbo-speechcpp-cuda75"])
+    owner_slug = args.kaggle_user or "oceanhave"
+    datasets = list(args.dataset_sources or [f"{owner_slug}/jumbo-speechcpp-cuda75"])
+    cache_ds = ""
+    if not args.no_cache:
+        cache_ds = (args.cache_dataset or f"{owner_slug}/manga-editor-drama3-cache").strip()
+        if args.cache_dataset:
+            if cache_ds not in datasets:
+                datasets.append(cache_ds)
+        else:
+            try:
+                tok = _resolve_kaggle_token(args.token)
+                if dataset_exists(cache_ds, tok) and cache_ds not in datasets:
+                    datasets.append(cache_ds)
+            except Exception:
+                pass
+
     metadata = {
         "id": f"{args.kaggle_user}/{args.kernel_slug}" if args.kaggle_user else args.kernel_slug,
         "title": args.kernel_slug,
@@ -281,6 +318,7 @@ def cmd_package(args: argparse.Namespace) -> int:
         "enable_internet": True,
         "machine_shape": "NvidiaTeslaT4",
         "dataset_sources": datasets,
+        "cache_dataset": cache_ds,
     }
     (out_dir / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
@@ -700,6 +738,9 @@ def build_parser() -> argparse.ArgumentParser:
     pkg.add_argument("--poll-seconds", type=int, default=None, help="Optional default POLL_INTERVAL_SECONDS (default: 30).")
     pkg.add_argument("--queue-dataset", default="", help="Optional default QUEUE_DATASET_REF (<owner>/<slug>).")
     pkg.add_argument("--status-dataset", default="", help="Optional default STATUS_DATASET_REF (<owner>/<slug>).")
+    pkg.add_argument("--cache-dataset", default="", help="Optional Drama 3 + voice cache dataset (<owner>/manga-editor-drama3-cache).")
+    pkg.add_argument("--no-cache", action="store_true", help="Do not auto-attach Drama 3 cache dataset.")
+    pkg.add_argument("--token", default=None, help="Optional Kaggle Bearer token for cache dataset lookup.")
     pkg.set_defaults(func=cmd_package)
 
     ver = sub.add_parser("verify", help="Verify downloaded Kaggle Phase 5A outputs and run validate_stage.py --stage timeline.")
