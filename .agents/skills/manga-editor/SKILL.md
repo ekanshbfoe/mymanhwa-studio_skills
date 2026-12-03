@@ -80,7 +80,7 @@ New series: `python .agents/skills/manga-editor/scripts/init_series.py --slug <s
 Run **directly in the main conversation** (no subagents):
 1. Build 3x2 story sheets: `python .agents/skills/manga-editor/scripts/build_contact_sheets.py --work-dir "<work_dir>" --preset story`.
 2. Read `series/<slug>/series_bible.json`, `story_memory.md`, `chapters/ch_{N-1:04d}/summary.md` (if `N > 1`), `<work_dir>/panels.json` (`gutter_text_before`/`after`), and the style/narration/audio guides.
-3. View `story_sheets/story_*.jpg` with `read_file` in reading order and write `storyboard.json` + `memory_delta.json` (`>= 50%` Devanagari, English loanwords in Latin, zero Romanized Hindi, valid presets/transitions/SFX).
+3. View `story_sheets/story_*.jpg` with `read_file` in reading order and write `storyboard.json` + `memory_delta.json` following Avni's detailed explanation voice in [narration-rules.md](resources/narration-rules.md) (insider `b_0001` curiosity hook, sticky names within 20–30s, natural spoken Hinglish with zero bookish Hindi/calques, varied dialogue structures, warm dost reactions without over-explaining jokes, subscribe-free curiosity chapter ending, `>= 50%` Devanagari, English loanwords in Latin, zero Romanized Hindi, valid upright presets/transitions/SFX).
 4. Validate & commit:
    ```bash
    python .agents/skills/manga-editor/scripts/validate_stage.py --stage storyboard --file "<work_dir>/storyboard.json"
