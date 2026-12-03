@@ -224,7 +224,7 @@ class PanelsManifest(BaseModel):
 
     schema_version: Literal[1] = 1
     series_slug: str = Field(default="", max_length=120)
-    chapter_number: int = Field(..., ge=1)
+    chapter_number: int = Field(..., ge=0)
     chapter_id: str = Field(..., pattern=r"^ch_\d{4}$")
     title: str = Field(default="", max_length=200)
     layout: Literal["strip", "page", "mixed"] = "strip"
@@ -523,8 +523,6 @@ class StoryboardBeat(BaseModel):
         count = len(self.panel_ids)
         if is_multi and count < 2:
             raise ValueError(f"multi-panel preset {self.preset.name!r} requires 2-3 panels, got {count}")
-        if not is_multi and count != 1:
-            raise ValueError(f"single-panel preset {self.preset.name!r} requires exactly 1 panel, got {count}")
         return self
 
 
@@ -532,7 +530,7 @@ class StoryboardDoc(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: Literal[1] = 1
-    chapter_number: int = Field(..., ge=1)
+    chapter_number: int = Field(..., ge=0)
     chapter_id: str = Field(..., pattern=r"^ch_\d{4}$")
     title: str = Field(default="", max_length=200)
     ambient_effect: AmbientEffect = AmbientEffect.dust
@@ -631,7 +629,7 @@ class TimelineDoc(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: Literal[1] = 1
-    chapter_number: int = Field(..., ge=1)
+    chapter_number: int = Field(..., ge=0)
     chapter_id: str = Field(..., pattern=r"^ch_\d{4}$")
     fps: int = Field(default=CANVAS_FPS, ge=12, le=60)
     total_duration_ms: int = Field(..., ge=int(MIN_BEAT_SECONDS * 1000))
@@ -713,8 +711,8 @@ class ArcCompression(BaseModel):
 
     arc_id: str = Field(..., pattern=r"^arc_\d{2,4}$")
     arc_title: str = Field(..., min_length=1, max_length=150)
-    from_chapter: int = Field(..., ge=1)
-    to_chapter: int = Field(..., ge=1)
+    from_chapter: int = Field(..., ge=0)
+    to_chapter: int = Field(..., ge=0)
     recap_summary: str = Field(..., min_length=1, max_length=2000)
 
     @model_validator(mode="after")
@@ -728,7 +726,7 @@ class MemoryDelta(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: Literal[1] = 1
-    chapter_number: int = Field(..., ge=1)
+    chapter_number: int = Field(..., ge=0)
     chapter_title: str = Field(default="", max_length=200)
     add_characters: list[CharacterEntry] = Field(default_factory=list)
     update_characters: list[CharacterUpdate] = Field(default_factory=list)

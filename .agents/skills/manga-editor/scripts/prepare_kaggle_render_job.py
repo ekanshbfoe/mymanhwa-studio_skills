@@ -443,6 +443,37 @@ def cmd_package(args: argparse.Namespace) -> int:
     return 0
 
 
+def push_render_dataset(
+    tar_path: Path,
+    dataset_ref: str,
+    notes: str = "Phase 5B render job.tar",
+    token: str | None = None,
+) -> dict:
+    """Stream job.tar to a private Kaggle Dataset via curl.exe -T (avoiding urllib RAM buffering)."""
+    if not tar_path.is_file():
+        raise FileNotFoundError(f"job.tar not found: {tar_path}")
+    if "/" not in dataset_ref:
+        raise ValueError(f"Expected <owner>/<slug> dataset ref, got {dataset_ref!r}")
+    owner, slug = dataset_ref.split("/", 1)
+    tok = _resolve_kaggle_token(token)
+    res = _kaggle_push_dataset_files(owner, slug, {tar_path.name: tar_path}, tok, notes)
+    return {
+        "status": "uploaded",
+        "dataset_ref": dataset_ref,
+        "tar_path": str(tar_path),
+        "tar_size_mb": round(tar_path.stat().st_size / (1024 * 1024), 2),
+        "upload_result": res,
+    }
+
+
+def cmd_push_dataset(args: argparse.Namespace) -> int:
+    tar_path = args.job_tar
+    ds_ref = args.dataset if "/" in args.dataset else f"{args.kaggle_user}/{args.dataset}"
+    res = push_render_dataset(tar_path=tar_path, dataset_ref=ds_ref, notes=args.notes, token=args.token)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     video_path: Path = args.video
     tl_path: Path = args.timeline
@@ -575,6 +606,14 @@ def build_parser() -> argparse.ArgumentParser:
     pkg.add_argument("--stamp", default="", help="Optional explicit job STAMP override")
     pkg.add_argument("--token", default=None, help="Optional Kaggle API token (auto-resolves from env, ~/.kaggle/access_token, or mcp_config.json).")
     pkg.set_defaults(func=cmd_package)
+
+    up = sub.add_parser("push-dataset", help="Stream job.tar to a private Kaggle Dataset using curl.exe -T.")
+    up.add_argument("--job-tar", required=True, type=Path, help="Path to packaged job.tar.")
+    up.add_argument("--kaggle-user", default="oceanhave")
+    up.add_argument("--dataset", default="manga-editor-render-job", help="Dataset slug or <owner>/<slug>.")
+    up.add_argument("--notes", default="Phase 5B job.tar upload")
+    up.add_argument("--token", default=None)
+    up.set_defaults(func=cmd_push_dataset)
 
     ver = sub.add_parser("verify", help="Verify final.mp4 resolution, fps, duration vs timeline.json, and LUFS loudness.")
     ver.add_argument("--video", required=True, type=Path)

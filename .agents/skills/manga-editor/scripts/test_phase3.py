@@ -307,6 +307,33 @@ def test_blank_chunk_filter_and_keep_full_chunks(tmp: Path) -> None:
     assert len(list((work_dir / "chunks").glob("*.png"))) == len(meta_dbg["chunks"])
 
 
+def test_gutter_coordinate_normalization_and_validation(tmp: Path) -> None:
+    """Verify _normalize_gutter_list accepts y_center, y, and bbox, and fails loudly on missing coords."""
+    sys.path.insert(0, str(SCRIPTS_DIR))
+    import crop_and_prep_16x9  # noqa: E402
+
+    norm = crop_and_prep_16x9._normalize_gutter_list(
+        [
+            {"y_center": 120, "text": "FIRST BOX"},
+            {"y": 340.4, "text": "SECOND Y BOX"},
+            {"bbox": [500, 100, 620, 900], "text": "THIRD BBOX"},
+        ],
+        chunk_id="chunk_0001",
+    )
+    assert norm == [
+        {"y_center": 120, "text": "FIRST BOX"},
+        {"y_center": 340, "text": "SECOND Y BOX"},
+        {"y_center": 560, "text": "THIRD BBOX"},
+    ], f"Unexpected normalized gutters: {norm}"
+
+    try:
+        crop_and_prep_16x9._normalize_gutter_list([{"text": "NO COORDS"}], chunk_id="chunk_0002")
+    except ValueError as exc:
+        assert "chunk_0002" in str(exc) and "NO COORDS" in str(exc)
+    else:
+        raise AssertionError("Expected ValueError when gutter_texts item lacks usable vertical coordinates")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="test_phase3.py",
@@ -320,10 +347,12 @@ def main() -> int:
         test_manhwa_seam_union_gutters_and_curation(tmp)
         test_manga_reading_order(tmp)
         test_blank_chunk_filter_and_keep_full_chunks(tmp)
+        test_gutter_coordinate_normalization_and_validation(tmp)
 
     print(
         "ALL PHASE 3 TESTS PASSED: --help, seam overlap union, gutter-text dedup/attach, "
-        "4x4 contact sheets, blank-chunk filter + zero-temp-PNG, curation text preservation, and manga RTL."
+        "y/bbox gutter normalization, 4x4 contact sheets, blank-chunk filter + zero-temp-PNG, "
+        "curation text preservation, and manga RTL."
     )
     return 0
 

@@ -115,13 +115,31 @@ def _normalize_box_list(raw_list: list[Any]) -> list[dict[str, Any]]:
     return out
 
 
-def _normalize_gutter_list(raw_list: list[Any]) -> list[dict[str, Any]]:
+def _normalize_gutter_list(raw_list: list[Any], chunk_id: str = "") -> list[dict[str, Any]]:
+    """Normalize gutter_texts entries accepting y_center, y, or bbox [y_min, x_min, y_max, x_max]."""
     out: list[dict[str, Any]] = []
-    for item in raw_list:
-        if isinstance(item, dict) and "text" in item and "y_center" in item:
-            text = str(item["text"]).strip()
-            if text:
-                out.append({"y_center": int(round(item["y_center"])), "text": text})
+    ctx = f" in {chunk_id}" if chunk_id else ""
+    for idx, item in enumerate(raw_list):
+        if not isinstance(item, dict) or "text" not in item:
+            raise ValueError(f"Invalid gutter_texts[{idx}]{ctx}: expected dict with 'text', got {item!r}")
+        text = str(item["text"]).strip()
+        if not text:
+            continue
+        if item.get("y_center") is not None:
+            y_val = float(item["y_center"])
+        elif item.get("y") is not None:
+            y_val = float(item["y"])
+        elif isinstance(item.get("bbox"), (list, tuple)) and len(item["bbox"]) == 4:
+            y_min, _, y_max, _ = item["bbox"]
+            y_val = (float(y_min) + float(y_max)) / 2.0
+        elif item.get("y_min") is not None and item.get("y_max") is not None:
+            y_val = (float(item["y_min"]) + float(item["y_max"])) / 2.0
+        else:
+            raise ValueError(
+                f"gutter_texts[{idx}]{ctx} ({text[:40]!r}) lacks usable vertical coordinate "
+                "('y_center', 'y', or 'bbox')"
+            )
+        out.append({"y_center": int(round(y_val)), "text": text})
     return out
 
 
@@ -137,7 +155,7 @@ def _extract_chunk_detections(
             cid = entry["chunk_id"]
             raw_panels = entry.get("panels", entry.get("boxes", []))
             panels_by_chunk[cid] = _normalize_box_list(raw_panels)
-            gutters_by_chunk[cid] = _normalize_gutter_list(entry.get("gutter_texts", []))
+            gutters_by_chunk[cid] = _normalize_gutter_list(entry.get("gutter_texts", []), chunk_id=cid)
     elif isinstance(det_data, dict):
         for cid, raw_list in det_data.items():
             if isinstance(raw_list, list):

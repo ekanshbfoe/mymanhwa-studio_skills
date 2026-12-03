@@ -123,15 +123,30 @@ def test_stage_validation(tmp: Path) -> None:
     assert res.returncode != 0, "Invalid SFX filename should be rejected"
     assert "sfx" in res.stderr.lower(), f"Expected SFX error, got: {res.stderr}"
 
-    # Invalid 3: IMPACT_CAPS & transition_in > 0.30s & preset panel count mismatch
+    # Multi-panel beats allow standard upright camera presets (e.g., hold/zoom),
+    # while legacy split_screen/floating_panels/horizontal_slices still require 2-3 panels.
+    upright_multi = json.loads(json.dumps(valid_storyboard))
+    upright_multi["beats"][1]["preset"] = {"name": "zoom", "params": {"from": 1.0, "to": 1.12, "focus": [0.5, 0.4]}}
+    upright_multi_file = tmp / "upright_multi.json"
+    upright_multi_file.write_text(json.dumps(upright_multi, ensure_ascii=False), encoding="utf-8")
+    res = _run_cli("validate_stage.py", ["--stage", "storyboard", "--file", str(upright_multi_file)])
+    assert res.returncode == 0, f"Multi-panel beat with standard upright preset should pass: {res.stderr}"
+
+    bad_legacy_single = json.loads(json.dumps(valid_storyboard))
+    bad_legacy_single["beats"][0]["preset"] = {"name": "split_screen", "params": {"orientation": "vertical"}}
+    bad_legacy_file = tmp / "bad_legacy_single.json"
+    bad_legacy_file.write_text(json.dumps(bad_legacy_single, ensure_ascii=False), encoding="utf-8")
+    res = _run_cli("validate_stage.py", ["--stage", "storyboard", "--file", str(bad_legacy_file)])
+    assert res.returncode != 0, "Legacy multi-panel preset on 1 panel should still fail"
+
+    # Invalid 3: IMPACT_CAPS & transition_in > 0.30s
     bad_caps = json.loads(json.dumps(valid_storyboard))
     bad_caps["beats"][0]["preset"] = {"name": "action_tilt", "params": {"angle": 12.0, "punch": 1.4}}
     bad_caps["beats"][0]["transition_in"] = {"name": "fade", "duration": 0.6}
-    bad_caps["beats"][1]["preset"] = {"name": "hold", "params": {}}
     bad_caps_file = tmp / "bad_caps.json"
     bad_caps_file.write_text(json.dumps(bad_caps, ensure_ascii=False), encoding="utf-8")
     res = _run_cli("validate_stage.py", ["--stage", "storyboard", "--file", str(bad_caps_file)])
-    assert res.returncode != 0, "IMPACT_CAPS / transition / panel count violations should be rejected"
+    assert res.returncode != 0, "IMPACT_CAPS / transition violations should be rejected"
 
     # Valid TimelineDoc (verifying lead_s pre-roll on riser/whoosh)
     timeline = {

@@ -7,8 +7,10 @@ import argparse
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -489,20 +491,86 @@ def _kaggle_download_file(owner: str, slug: str, file_name: str, token: str) -> 
         raise
 
 
-def _kaggle_push_dataset_files(owner: str, slug: str, file_map: dict[str, bytes], token: str, notes: str) -> dict:
-    tokens = []
-    for fname, data in file_map.items():
-        start = _kaggle_post(
-            "blobs.BlobApiService",
-            "StartBlobUpload",
-            {"type": "DATASET", "name": fname, "contentLength": len(data)},
-            token,
+def _upload_blob_curl(curl_bin: str, url: str, file_path: Path, fname: str) -> None:
+    """Stream a file to Kaggle's signed blob upload URL via curl -T."""
+    proc = subprocess.run(
+        [
+            curl_bin,
+            "-sS",
+            "-X",
+            "PUT",
+            "-T",
+            str(file_path),
+            "--max-time",
+            "600",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+            "-w",
+            "\n%{http_code}",
+            url,
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    out = (proc.stdout or "").strip()
+    body, _, code_str = out.rpartition("\n") if "\n" in out else ("", "", out)
+    try:
+        http_code = int(code_str.strip()) if code_str.strip().isdigit() else 0
+    except ValueError:
+        http_code = 0
+    if proc.returncode != 0 or http_code not in (200, 201):
+        err_detail = (proc.stderr or body or out).strip()[-400:]
+        raise RuntimeError(
+            f"Blob PUT via curl failed for {fname} (exit={proc.returncode}, http={http_code}): {err_detail}"
         )
-        put_req = urllib.request.Request(start["createUrl"], data=data, method="PUT")
-        with urllib.request.urlopen(put_req, timeout=180) as resp:
-            if resp.status not in (200, 201):
-                raise RuntimeError(f"Blob PUT failed for {fname}: HTTP {resp.status}")
-        tokens.append({"token": start["token"]})
+
+
+def _upload_blob_urllib(url: str, data: bytes, fname: str) -> None:
+    """Fallback blob PUT using Python urllib when curl is unavailable."""
+    put_req = urllib.request.Request(url, data=data, method="PUT")
+    with urllib.request.urlopen(put_req, timeout=600) as resp:
+        if resp.status not in (200, 201):
+            raise RuntimeError(f"Blob PUT failed for {fname}: HTTP {resp.status}")
+
+
+def _kaggle_push_dataset_files(
+    owner: str,
+    slug: str,
+    file_map: dict[str, bytes | Path],
+    token: str,
+    notes: str,
+) -> dict:
+    tokens = []
+    curl_bin = shutil.which("curl.exe") or shutil.which("curl")
+    with tempfile.TemporaryDirectory(prefix="kaggle_blob_") as td:
+        tmp_dir = Path(td)
+        for idx, (fname, payload) in enumerate(file_map.items()):
+            if isinstance(payload, Path):
+                if not payload.is_file():
+                    raise FileNotFoundError(f"Dataset upload file not found: {payload}")
+                content_len = payload.stat().st_size
+                upload_path = payload
+            else:
+                content_len = len(payload)
+                upload_path = tmp_dir / f"blob_{idx}_{Path(fname).name}"
+                upload_path.write_bytes(payload)
+
+            start = _kaggle_post(
+                "blobs.BlobApiService",
+                "StartBlobUpload",
+                {"type": "DATASET", "name": fname, "contentLength": content_len},
+                token,
+            )
+            if curl_bin:
+                _upload_blob_curl(curl_bin, start["createUrl"], upload_path, fname)
+            else:
+                raw_bytes = payload.read_bytes() if isinstance(payload, Path) else payload
+                _upload_blob_urllib(start["createUrl"], raw_bytes, fname)
+            tokens.append({"token": start["token"]})
     try:
         return _kaggle_post(
             "datasets.DatasetApiService",

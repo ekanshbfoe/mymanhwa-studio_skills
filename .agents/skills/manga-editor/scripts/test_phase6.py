@@ -231,9 +231,17 @@ def _test_qa_video_pass_and_fail(tmp: Path) -> None:
 
 
 def _test_compact_hook(tmp: Path) -> None:
-    hook = SCRIPT_DIR / "compact_nudge_hook.py"
+    repo_root = SCRIPT_DIR.parent.parent.parent.parent
+    hooks_cfg = json.loads((repo_root / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+    cmd_str = hooks_cfg["manga-editor-compact-nudge"]["PreInvocation"][0]["command"]
+    parts = cmd_str.split()
+    rel_script = next((p for p in parts if p.endswith(".py")), "")
+    assert rel_script, f"Expected python script path in hook command: {cmd_str!r}"
+    resolved_script = (repo_root / rel_script).resolve()
+    assert resolved_script.is_file(), f"Hook command path does not exist on disk: {resolved_script}"
+
     res = subprocess.run(
-        [sys.executable, str(hook)],
+        [sys.executable, str(resolved_script)],
         input=json.dumps({"conversationId": f"phase6_test_conv_{tmp.name}", "workspacePaths": [str(tmp)]}),
         capture_output=True,
         text=True,

@@ -29,6 +29,7 @@ import asyncio
 import base64
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -371,6 +372,44 @@ def spoken_words(text: str) -> list[str]:
     return [w for w in re.split(r"[^\w\u0900-\u097F]+", _CUE_RE.sub("", text)) if w]
 
 
+def _norm_tok(word: str) -> str:
+    return re.sub(r"[^\w\u0900-\u097F]+", "", word.lower())
+
+
+def _select_densest_word_span(used: list[int], words: list[list], matched_chars_by_word: dict[int, int]) -> list[int]:
+    """Keep the dominant dense word cluster(s) and drop stray island matches separated by wide gaps."""
+    if len(used) <= 2:
+        return used
+    clusters: list[list[int]] = [[used[0]]]
+    for idx in used[1:]:
+        prev = clusters[-1][-1]
+        word_gap = idx - prev - 1
+        time_gap = float(words[idx][0]) - float(words[prev][1])
+        if word_gap > 3 or time_gap > 1.2:
+            clusters.append([idx])
+        else:
+            clusters[-1].append(idx)
+    if len(clusters) == 1:
+        return used
+
+    weights = [sum(matched_chars_by_word.get(i, 1) for i in cl) for cl in clusters]
+    best_pos = max(range(len(clusters)), key=lambda k: (weights[k], len(clusters[k])))
+    best_weight = max(1, weights[best_pos])
+    kept_idxs: list[int] = list(clusters[best_pos])
+    # Expand across neighbors only when the neighbor is substantial (not a stray leaked-prefix island)
+    for pos in range(best_pos - 1, -1, -1):
+        if len(clusters[pos]) >= 2 and weights[pos] >= 0.30 * best_weight:
+            kept_idxs = clusters[pos] + kept_idxs
+        else:
+            break
+    for pos in range(best_pos + 1, len(clusters)):
+        if len(clusters[pos]) >= 2 and weights[pos] >= 0.30 * best_weight:
+            kept_idxs = kept_idxs + clusters[pos]
+        else:
+            break
+    return kept_idxs
+
+
 def hearing_match(text: str, words: list[list]) -> dict:
     want = "".join(skeleton(w) for w in spoken_words(text))
     pieces = [skeleton(str(w[2])) for w in words]
@@ -379,18 +418,171 @@ def hearing_match(text: str, words: list[list]) -> dict:
     if not want or not got:
         return {"heard": 0.0, "extra": 1.0 if got else 0.0, "start": None, "end": None}
     runs = [b for b in SequenceMatcher(None, want, got, autojunk=False).get_matching_blocks() if b.size >= _MIN_RUN]
-    used = sorted({owner[b.b + k] for b in runs for k in range(b.size)})
-    if not used:
+    matched_chars_by_word: dict[int, int] = {}
+    for b in runs:
+        for k in range(b.size):
+            w_idx = owner[b.b + k]
+            matched_chars_by_word[w_idx] = matched_chars_by_word.get(w_idx, 0) + 1
+    used_all = sorted(matched_chars_by_word)
+    if not used_all:
         return {"heard": 0.0, "extra": 1.0, "start": None, "end": None}
+    used = _select_densest_word_span(used_all, words, matched_chars_by_word)
     first, last = used[0], used[-1]
     inside = "".join(pieces[first : last + 1])
-    matched = sum(b.size for b in runs)
+    matched_span = sum(matched_chars_by_word.get(i, 0) for i in range(first, last + 1))
     return {
-        "heard": round(matched / len(want), 3),
-        "extra": round(max(0.0, 1 - matched / max(len(inside), 1)), 3),
+        "heard": round(matched_span / len(want), 3),
+        "extra": round(max(0.0, 1 - matched_span / max(len(inside), 1)), 3),
         "start": float(words[first][0]),
         "end": float(words[last][1]),
+        "first_idx": first,
+        "last_idx": last,
+        "leading_unmatched": first,
     }
+
+
+def detect_calibration_leak(
+    text: str,
+    words: list[list],
+    cal_text: str = VOICE_CALIBRATION_TEXT,
+) -> dict | None:
+    """Detect VOICE_CALIBRATION_TEXT leaks via 3+ consecutive word match or strong fuzzy match."""
+    if not words or not cal_text.strip():
+        return None
+    cal_words = spoken_words(cal_text)
+    if len(cal_words) < 3:
+        return None
+    cal_norm = [_norm_tok(w) for w in cal_words]
+    cal_skels = [skeleton(w) or _norm_tok(w) for w in cal_words]
+    got_norm = [_norm_tok(str(w[2])) for w in words]
+    got_skels = [skeleton(str(w[2])) or _norm_tok(str(w[2])) for w in words]
+
+    target_norm = [_norm_tok(w) for w in spoken_words(text)]
+    target_joined = " ".join(target_norm)
+    target_skel = "".join(skeleton(w) for w in spoken_words(text))
+
+    def _tok_match(g_idx: int, c_idx: int) -> bool:
+        if not got_norm[g_idx] or not cal_norm[c_idx]:
+            return False
+        if got_norm[g_idx] == cal_norm[c_idx]:
+            return True
+        if len(cal_skels[c_idx]) >= 2 and got_skels[g_idx] == cal_skels[c_idx]:
+            return True
+        return SequenceMatcher(None, got_skels[g_idx], cal_skels[c_idx]).ratio() >= 0.85 and len(cal_skels[c_idx]) >= 2
+
+    best_span: tuple[int, int, str] | None = None
+    # 1. Any 3+ consecutive word match against VOICE_CALIBRATION_TEXT
+    n_got, n_cal = len(words), len(cal_words)
+    for j in range(n_got - 2):
+        for i in range(n_cal - 2):
+            k = 0
+            while j + k < n_got and i + k < n_cal and _tok_match(j + k, i + k):
+                k += 1
+            if k >= 3:
+                span_phrase = " ".join(got_norm[j : j + k]).strip()
+                if span_phrase and span_phrase in target_joined:
+                    continue
+                if best_span is None or k > (best_span[1] - best_span[0] + 1):
+                    best_span = (j, j + k - 1, f"3+ consecutive calibration words ({' '.join(str(words[x][2]).strip() for x in range(j, j + k))})")
+
+    # 2. Strong fuzzy match on 4+ word windows (catches slightly mangled ASR of the greeting)
+    if best_span is None and n_got >= 4:
+        cal_full_skel = "".join(cal_skels)
+        max_w = min(n_got, n_cal + 2)
+        for j in range(0, min(n_got - 3, 6)):
+            for wlen in range(min(max_w, n_got - j), 3, -1):
+                win_skel = "".join(got_skels[j : j + wlen])
+                if len(win_skel) < 10:
+                    continue
+                # Compare against best matching contiguous slice of calibration text
+                best_ratio = SequenceMatcher(None, win_skel, cal_full_skel).ratio()
+                for c_start in range(max(1, n_cal - wlen + 1)):
+                    c_slice = "".join(cal_skels[c_start : min(n_cal, c_start + wlen)])
+                    if len(c_slice) >= 8:
+                        r = SequenceMatcher(None, win_skel, c_slice).ratio()
+                        if r > best_ratio:
+                            best_ratio = r
+                t_ratio = SequenceMatcher(None, win_skel, target_skel).ratio() if target_skel else 0.0
+                if best_ratio >= 0.72 and best_ratio > t_ratio + 0.10:
+                    best_span = (j, j + wlen - 1, f"strong fuzzy calibration match (ratio={best_ratio:.2f})")
+                    break
+            if best_span is not None:
+                break
+
+    if best_span is None:
+        return None
+
+    l_start, l_end, desc = best_span
+    post_words = words[l_end + 1 :]
+    pre_match = hearing_match(text, words[:l_start]) if l_start > 0 else {"start": None, "heard": 0.0}
+    post_match = hearing_match(text, post_words) if post_words else {"start": None, "heard": 0.0}
+    full_match = hearing_match(text, words)
+
+    tangled = (
+        (pre_match["start"] is not None and pre_match["heard"] >= 0.15)
+        or not post_words
+        or post_match["start"] is None
+        or post_match["heard"] < RELAXED_MIN_HEARD_SHORT
+        or (full_match["heard"] - post_match["heard"] > 0.25)
+    )
+    return {
+        "kind": "tangled" if tangled else "prefix",
+        "leak_start_idx": l_start,
+        "leak_end_idx": l_end,
+        "leak_end_s": float(words[l_end][1]),
+        "matched_phrase": " ".join(str(words[x][2]).strip() for x in range(l_start, l_end + 1)),
+        "reason": f"calibration leak ({desc})",
+    }
+
+
+def resolve_calibration_leak(
+    text: str,
+    pcm: np.ndarray,
+    rate: int,
+    words: list[list],
+    cal_text: str = VOICE_CALIBRATION_TEXT,
+) -> tuple[np.ndarray, list[list], float, str | None]:
+    """Slice strictly after a clean prefix calibration leak, or reject tangled takes."""
+    leak = detect_calibration_leak(text, words, cal_text=cal_text)
+    if leak is None:
+        return pcm, words, 0.0, None
+    if leak["kind"] == "tangled":
+        return pcm, words, 0.0, f"{leak['reason']} tangled with beat text"
+
+    leak_end_s = leak["leak_end_s"]
+    min_sample = min(len(pcm), int(math.ceil(leak_end_s * rate)))
+    hi_s = min(len(pcm) / rate, leak_end_s + 0.15)
+    q_sample = _quietest(pcm, rate, leak_end_s, hi_s)
+    slice_sample = min(len(pcm), max(min_sample, q_sample))
+    if slice_sample >= len(pcm):
+        return pcm, words, 0.0, f"{leak['reason']} left empty audio after slice"
+
+    slice_s = slice_sample / rate
+    out_pcm = pcm[slice_sample:].astype(np.float64)
+    fade = min(len(out_pcm), max(1, int(_FADE_S * rate)))
+    if fade:
+        out_pcm[:fade] *= np.linspace(0.0, 1.0, fade)
+    sliced_i16 = np.clip(np.round(out_pcm), -32768, 32767).astype("<i2")
+
+    post_words = [
+        [round(max(0.0, float(w[0]) - slice_s), 4), round(max(0.0, float(w[1]) - slice_s), 4), *w[2:]]
+        for w in words[leak["leak_end_idx"] + 1 :]
+    ]
+    return sliced_i16, post_words, round(slice_s, 3), None
+
+
+def trim_sanity_problem(text: str, kept_pcm: np.ndarray, rate: int, prefix_cut_s: float) -> str | None:
+    """Reject takes with excessive trimmed prefix or abnormal kept duration vs. character count."""
+    want = expected_seconds(text)
+    if prefix_cut_s > max(2.8, 0.90 * want):
+        return f"excessive trimmed prefix ({prefix_cut_s:.1f}s for ~{want:.1f}s)"
+    if spoken_chars(text) >= 12 and want >= 1.5:
+        kept_s = len(kept_pcm) / rate
+        if kept_s < max(0.7, 0.45 * want - 0.35):
+            return f"abnormal kept duration ({kept_s:.1f}s too short for ~{want:.1f}s)"
+        if kept_s > max(2.5, 2.15 * want + 0.6):
+            return f"abnormal kept duration ({kept_s:.1f}s too long for ~{want:.1f}s)"
+    return None
 
 
 def relaxed_heard_problem(text: str, match: dict) -> str | None:
@@ -414,11 +606,24 @@ def _quietest(pcm: np.ndarray, rate: int, lo: float, hi: float) -> int:
     return a + int(np.argmin(np.mean(frames**2, axis=1))) * win + win // 2
 
 
-def cut_to_line(pcm: np.ndarray, rate: int, match: dict) -> tuple[np.ndarray, float]:
+def cut_to_line(
+    pcm: np.ndarray,
+    rate: int,
+    match: dict,
+    text: str | None = None,
+    words: list[list] | None = None,
+) -> tuple[np.ndarray, float]:
+    if text is not None and words is not None:
+        match = hearing_match(text, words)
     if match["start"] is None:
         return pcm, 0.0
     seconds = len(pcm) / rate
-    start = _quietest(pcm, rate, match["start"] - HEAR_MARGIN_S, match["start"]) if match["start"] > HEAR_MARGIN_S else 0
+    if match["start"] > HEAR_MARGIN_S:
+        start = _quietest(pcm, rate, match["start"] - HEAR_MARGIN_S, match["start"])
+    elif match.get("leading_unmatched", 0) > 0 and match["start"] > 0.05:
+        start = _quietest(pcm, rate, max(0.0, match["start"] - 0.12), match["start"])
+    else:
+        start = 0
     end = _quietest(pcm, rate, match["end"], match["end"] + HEAR_MARGIN_S) if match["end"] < seconds - HEAR_MARGIN_S else len(pcm)
     if start == 0 and end == len(pcm):
         return pcm, 0.0
@@ -929,19 +1134,35 @@ async def synthesize_beat(
         trimmed, head, tail = trim_silence(pcm, rate)
 
         words = whisper_words(asr, trimmed, rate)
+        trimmed, words, cal_cut_s, prob_leak = resolve_calibration_leak(plain_fallback, trimmed, rate, words)
+        if cal_cut_s > 0.0:
+            trimmed, head_after_cal, _ = trim_silence(trimmed, rate)
+            shift_s = head_after_cal / rate
+            if shift_s > 0.0:
+                words = [
+                    [round(max(0.0, float(w[0]) - shift_s), 4), round(max(0.0, float(w[1]) - shift_s), 4), *w[2:]]
+                    for w in words
+                ]
         match = hearing_match(plain_fallback, words)
-        cut_s = 0.0
+        cut_s = cal_cut_s
+        line_cut_s = 0.0
         clip_dur = len(trimmed) / rate
-        if match["start"] is not None and match["heard"] >= 0.45 and (match["start"] > 0.8 or (clip_dur - match["end"]) > 1.0):
-            trimmed, cut_s = cut_to_line(trimmed, rate, match)
+        if match["start"] is not None and match["heard"] >= 0.45 and (
+            match["start"] > 0.45 or match.get("leading_unmatched", 0) >= 2 or (clip_dur - match["end"]) > 1.0
+        ):
+            trimmed, line_cut_s = cut_to_line(trimmed, rate, match, text=plain_fallback, words=words)
             trimmed, _, _ = trim_silence(trimmed, rate)
+            cut_s = round(cal_cut_s + line_cut_s, 3)
 
         prob_basic = take_problem(plain_fallback, trimmed, rate, res.get("stop"))
         prob_asr = relaxed_heard_problem(plain_fallback, match)
-        problem = prob_basic or prob_asr
+        prob_sanity = trim_sanity_problem(plain_fallback, trimmed, rate, cut_s)
+        problem = prob_leak or prob_basic or prob_asr or prob_sanity
         score = (
+            prob_leak is None,
             prob_basic is None,
             prob_asr is None,
+            prob_sanity is None,
             match["heard"],
             -distance_to_expected(plain_fallback, trimmed, rate),
         )

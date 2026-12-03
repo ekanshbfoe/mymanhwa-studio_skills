@@ -16,18 +16,17 @@ This blueprint merges the visual polish of our priority YouTube references with 
 | **#6 (Script/Energy)** | **UI Sky** (`nC514An28uU`, 11m46s) | Vertical/square panels over blurred/darkened sidebars (plus custom meme intro composites) | **Aggressive face/expression zooms, dutch tilts**, rain streaks, blood/speed-line energy | Punchy fast cuts synced to comedic/action beats | Tight crops on faces/reactions; no burned-in subtitles; human commentary energy |
 
 ### Merged Aesthetic Decision
-- **Visual Baseline = #1 Queen Manga** (clean blurred-panel pillarbox, intact speech bubbles, no burned-in subtitles, subtle dust/vignette, cold-open straight into the story).
-- **Selective Upgrades from #3, #4, #5, #6**:
+- **Visual Baseline = #1 Queen Manga + #2 Recap Sage Hindi** (one upright panel at a time over blurred, darkened pillarbox sidebars, intact speech bubbles, no burned-in subtitles, subtle dust/vignette, cold-open straight into the story).
+- **Selective Upgrades from #3, #4, #6**:
   - Use **tight face/bubble focus zooms** (#3 / #6) for hooks, emotional reactions, and cliffhangers—subject to `MAX_UPSCALE = 2.0`.
-  - Use **drop-shadowed floating panels / split screens** (#5 / `Project_Jumbo`) for 2–3 panel multi-beat moments (confrontations, character line-ups, eye-contact strips).
-  - Use **subtle dutch tilts & decaying impact jitter** (#6 / `Project_Jumbo`) strictly capped so hits feel punchy without throwing the panel off-screen.
-  - **Explicitly Excluded**: Retro VHS overlays / RGB chromatic aberration (#4), blanked-out empty white speech bubbles (#4), burned-in word-by-word subtitles, and live talking-head intros (#5).
+  - Keep **all framing strictly upright (`0°`)**—even on 2–3 panel beats, sequence panels cleanly one upright full-height panel at a time using standard upright camera presets (`hold`, `zoom`, `pan`, `shake`, `action_tilt` punch, `kinetic_jitter`, `panoramic_fade`, `hud_popup`) instead of complex split-screen/tilted/floating collages.
+  - **Explicitly Excluded**: Complex split-screen/floating collages, diagonal tilts (`angle != 0`), retro VHS overlays / RGB chromatic aberration (#4), blanked-out empty white speech bubbles (#4), burned-in word-by-word subtitles, and live talking-head intros (#5).
 
 ---
 
 ## 2. Canvas & Framing Rules (`1920x1080`, `30 fps`) — Applied at Video Assembly (Step 6)
 
-> **Pipeline Boundary:** Step 2 (`crop_and_prep_16x9.py`) outputs **clean, tightly cropped raw panels ONLY** (`panels/p_NNNN.png`). Do **not** bake `1920×1080` blurred backdrops into static panel PNGs in Step 2—blurred backdrops, drop shadows, radial vignettes, and multi-panel compositions are rendered dynamically in **Step 6 (Video Assembly)** so camera pans/zooms, `floating_panels`, `split_screen`, and `horizontal_slices` operate directly on raw panel pixels.
+> **Pipeline Boundary:** Step 2 (`crop_and_prep_16x9.py`) outputs **clean, tightly cropped raw panels ONLY** (`panels/p_NNNN.png`). Do **not** bake `1920×1080` blurred backdrops into static panel PNGs in Step 2—blurred backdrops, drop shadows, radial vignettes, and continuous ambient layers are rendered dynamically in **Step 6 (Video Assembly)** so camera pans and zooms operate directly on raw panel pixels.
 
 Ported from `Project_Jumbo` (`episode.ts`, `backdrop.py`, `framing.ts`):
 
@@ -37,7 +36,7 @@ Ported from `Project_Jumbo` (`episode.ts`, `backdrop.py`, `framing.ts`):
   - Pre-render optimization (for fast FFmpeg compositing): downscale to `480 px` width first, apply Gaussian blur scaled proportionally to **`40–44 px` at 1080p**, then apply **`brightness = 0.52`** and **`saturation = 1.12`** (balanced color-harmonized pillarbox matching `-WvA5a9AtP8`).
 - **Clean Upright Full-Height Framing (`visual-clean-v2`):**
   - Keep panels **strictly upright (`0°`)**—zero tilted cards or rotated impact angles.
-  - Fit single upright panels **flush full-height (`1080 px`, `0%` top/bottom padding)** centered horizontally with a subtle crisp edge shadow over the blurred backdrop (capped at `MAX_UPSCALE = 2.0`). Multi-panel storyboard beats (`split_screen`, `floating_panels`, `horizontal_slices`) sequence their panels cleanly one upright full-height panel at a time rather than tilted/sliding collages.
+  - Fit upright panels **flush full-height (`1080 px`, `0%` top/bottom padding)** centered horizontally with a subtle crisp edge shadow over the blurred backdrop (capped at `MAX_UPSCALE = 2.0`). Multi-panel storyboard beats (`panel_ids.length` = `2` or `3`) use standard upright camera presets and sequence their panels cleanly one upright full-height panel at a time rather than tilted/sliding collages.
   - **Render-Time White-Gutter Overhang Trim:** Before compositing, auto-trim overhanging white top/bottom gutter strips (e.g. bubbles dangling outside the drawn panel border) while keeping raw `panels/` PNGs untouched.
   - **Overscan Cap (`OVERSCAN = 0.02`)** and **`MAX_UPSCALE = 2.0`** remain enforced.
 - **Speech Bubbles & Watermark**:
@@ -62,7 +61,7 @@ Ported from `drama3.py` & `episode.ts` (`buildEpisodeSpec`):
 
 Every panel is **never dead frozen**—even `hold` applies a `3%/s` gentle push-in (`HOLD_PUSH_PER_SECOND = 0.03`). All impact presets obey `Project_Jumbo`'s `IMPACT_CAPS` (proven in video test 2 so hits read as hits rather than chaotic shaking).
 
-### A. Single-Panel Presets (`panel_ids.length === 1`)
+### A. Standard Upright Camera Presets (`panel_ids.length` = 1, 2, or 3)
 
 | Preset | Parameters (with defaults) | When to Use | FFmpeg Implementation Strategy |
 |---|---|---|---|
@@ -70,18 +69,15 @@ Every panel is **never dead frozen**—even `hold` applies a `3%/s` gentle push-
 | `zoom` | `from` (`1.0`), `to` (`1.15`), `focus` (`[0.5, 0.5]`) | Push in on faces/clues (`to > from`) or pull out for reveals (`to < from`) | Smooth cubic-eased `scale` + `crop` anchored at `(focus_x, focus_y)` |
 | `pan` | `direction` (`left\|right\|up\|down`), `distance` (`0.08`, max `0.5`) | Tall webtoon strips, wide establishing shots | Sine-eased `x(t)` or `y(t)` slide at slight base zoom (`1 + distance/2`) |
 | `shake` | `intensity` (`<= 10 px` @1080p), `frequency` (`<= 12 Hz`) | Rumbling, aura pressure, sustained tension | Seeded sinusoidal/noise `x, y` offset (±10 px) + tiny `1.03` scale |
-| `action_tilt` | `angle` (`-5°..+5°` capped), `punch` (`1.0..1.10` capped) | Sudden hits, weapon draws, UI Sky-style dramatic reveals | Fast spring-like ease-out scale punch (`1.10 → 1.02`) + slight rotation (`rotate` filter with `fillcolor=none`) |
-| `kinetic_jitter` | `intensity` (`<= 14 px`), `decay` (`<= 0.35`) | Sharp impacts, shock moments, screams | Exponentially decaying `x, y` jitter (`intensity * decay^t`) + quick scale pop (`1.08 → 1.02`) |
+| `action_tilt` | `angle` (`0°` upright enforced at render), `punch` (`1.0..1.10` capped) | Sudden hits, weapon draws, dramatic reveals | Fast spring-like ease-out upright scale punch (`1.06 → 1.01`, `0°` rotation) |
+| `kinetic_jitter` | `intensity` (`<= 14 px`), `decay` (`<= 0.35`) | Sharp impacts, shock moments, screams | Exponentially decaying `x, y` jitter (`intensity * decay^t`) + quick scale pop (`1.05 → 1.01`) |
 | `panoramic_fade` | `direction`, `fade` (`0.2`, max `0.5`) | Time skips, flashbacks, location shifts | Wide `0.12` pan + fade-in/out alpha envelope over `fade * duration` |
-| `hud_popup` | `text` (`1-120 chars`), `position` (`top\|center\|bottom`), `accent` (`#3ad6ff`) | System windows, stat boosts, quest alerts | Subtle `1.0 → 1.06` panel zoom + `drawbox`/`drawtext` glowing game-UI overlay |
+| `hud_popup` | `text` (`1-120 chars`), `position` (`top\|center\|bottom`), `accent` (`#3ad6ff`) | System windows, stat boosts, quest alerts | Subtle `1.0 → 1.05` panel zoom + glowing game-UI overlay |
 
-### B. Multi-Panel Presets (`panel_ids.length` = 2 or 3)
+### B. Multi-Panel Beats & Legacy Presets
 
-| Preset | Parameters | Layout & Motion | When to Use |
-|---|---|---|---|
-| `split_screen` | `orientation` (`vertical\|horizontal`), `stagger` (`0.25 s`) | 2–3 panels fill `92% × 88%` safe area with `2.5%` gutter; panels slide in sequentially with `stagger` delay + gentle `3%` zoom drift | Confrontations, action-reaction pairs, parallel events |
-| `floating_panels` | `tilt` (`4°`, max `12°`), `drift` (`6°`, max `15°`), `period` (`10 s`) | 2–3 portrait panels layered over backdrop with heavy drop shadows (NTC Anime style) and subtle floating sway | Character introductions, squad line-ups, reflective montage |
-| `horizontal_slices` | `drift` (`0.05`, max `0.2`), `lead` (`left\|right`) | 2–3 wide short strips stacked vertically; adjacent strips drift slowly in opposite horizontal directions | Eye-contact close-ups, tense stare-downs, rapid exchange |
+- **Default for Multi-Panel Beats (`2–3` panels):** Use standard upright presets (`hold`, `zoom`, `pan`, `shake`, `action_tilt`, `kinetic_jitter`, `panoramic_fade`, `hud_popup`). `phase5b_render_cpu.py` sequences all panels in the beat cleanly one upright full-height panel at a time over the blurred backdrop.
+- **Backward Compatibility:** Older storyboards that still contain `split_screen`, `floating_panels`, or `horizontal_slices` remain schema-valid when paired with `2–3` panels and render sequentially upright at `0°` without complex split-screen/floating collages.
 
 ---
 

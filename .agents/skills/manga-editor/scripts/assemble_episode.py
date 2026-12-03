@@ -489,6 +489,20 @@ def _resolve_chapter_videos(
     return resolved
 
 
+_REDUNDANT_CH_PREFIX_RE = re.compile(r"^(?:chapter|ch\.?)\s*\d+\s*(?:[-–—:|]+\s*|$)", re.IGNORECASE)
+
+
+def normalize_chapter_title(ch_title: str) -> str:
+    """Strip any redundant leading 'Chapter N - ' / 'Ch. N:' prefix from chapter titles."""
+    cleaned = (ch_title or "").strip()
+    while cleaned:
+        updated = _REDUNDANT_CH_PREFIX_RE.sub("", cleaned, count=1).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
+
+
 def assemble_episode(
     series_dir: Path,
     chapter_nums: list[int],
@@ -523,7 +537,7 @@ def assemble_episode(
     ts_lines: list[str] = []
     for (ch_num, _), dur in zip(pairs, durations):
         ch_meta = ch_index.get(str(ch_num)) or {}
-        ch_title = (ch_meta.get("title") or "").strip()
+        ch_title = normalize_chapter_title(ch_meta.get("title") or "")
         ts_str = format_yt_timestamp(cursor_s, force_hours=use_hours)
         label = f"Chapter {ch_num}" + (f" - {ch_title}" if ch_title else "")
         timestamps.append({"chapter_number": ch_num, "start_s": round(cursor_s, 3), "timestamp": ts_str, "label": label})

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -575,6 +576,169 @@ def _test_problem1_batching_auth_and_option_a(tmp: Path) -> None:
     assert not any(k.endswith((".wav", ".gguf")) for k in keys)
 
 
+def _test_fixes_2_to_7(tmp: Path) -> None:
+    """Verify calibration-leak guards, densest span cut, ambient_effect lookup, curl upload, and title normalization."""
+    # --- Fix #2A: Clean prefix calibration leak slices strictly AFTER leak_end_s ---
+    rate = 24000
+    t_arr = np.linspace(0.0, 5.0, rate * 5, endpoint=False)
+    pcm = (9000.0 * np.sin(2.0 * np.pi * 300.0 * t_arr)).astype("<i2")
+    beat_text = "अंधेरी सुरंग में एक डरावनी परछाई तेजी से आगे बढ़ती है।"
+    clean_words = [
+        [0.05, 0.45, "नमस्ते"],
+        [0.46, 0.72, "आज"],
+        [0.73, 0.98, "हम"],
+        [0.99, 1.25, "एक"],
+        [1.26, 1.55, "नई"],
+        [1.56, 1.95, "कहानी"],
+        [2.05, 2.35, "अंधेरी"],
+        [2.36, 2.70, "सुरंग"],
+        [2.71, 2.95, "में"],
+        [2.96, 3.20, "एक"],
+        [3.21, 3.55, "डरावनी"],
+        [3.56, 3.95, "परछाई"],
+        [3.96, 4.25, "तेजी"],
+        [4.26, 4.50, "से"],
+        [4.51, 4.75, "आगे"],
+        [4.76, 4.95, "बढ़ती"],
+        [4.96, 5.05, "है"],
+    ]
+    sliced_pcm, post_words, slice_s, leak_err = phase5a_voiceover.resolve_calibration_leak(
+        beat_text, pcm, rate, clean_words
+    )
+    assert leak_err is None, f"Prefix leak should slice cleanly, got error: {leak_err}"
+    assert slice_s >= 1.95, f"Expected slice strictly after calibration phrase (1.95s), got {slice_s}"
+    assert len(post_words) == 11 and post_words[0][2] == "अंधेरी"
+    assert len(sliced_pcm) <= int((5.0 - 1.95) * rate) + 10
+
+    # --- Fix #2B: Tangled calibration leak (no remaining target beat / intertwined) rejects immediately ---
+    tangled_words = [
+        [0.10, 0.45, "अंधेरी"],
+        [0.46, 0.80, "सुरंग"],
+        [0.85, 1.15, "नमस्ते"],
+        [1.16, 1.45, "आज"],
+        [1.46, 1.75, "हम"],
+        [1.76, 2.05, "नई"],
+        [2.06, 2.35, "कहानी"],
+    ]
+    _, _, _, tangled_err = phase5a_voiceover.resolve_calibration_leak(beat_text, pcm, rate, tangled_words)
+    assert tangled_err is not None and "tangled" in tangled_err, f"Expected tangled leak rejection, got {tangled_err}"
+
+    # --- Fix #2C: cut_to_line() / hearing_match() ignores stray single word in leaked prefix ---
+    stray_prefix_words = [
+        [0.05, 0.30, "गलत"],
+        [0.31, 0.65, "अंधेरी"],  # stray matching word inside leaked prefix!
+        [0.66, 0.95, "फालतू"],
+        [0.96, 1.25, "बकवास"],
+        [1.26, 1.55, "शुरू"],
+        [1.56, 1.85, "इधर"],
+        [2.10, 2.40, "अंधेरी"],
+        [2.41, 2.75, "सुरंग"],
+        [2.76, 3.00, "में"],
+        [3.01, 3.25, "एक"],
+        [3.26, 3.60, "डरावनी"],
+        [3.61, 4.00, "परछाई"],
+        [4.01, 4.30, "तेजी"],
+        [4.31, 4.55, "से"],
+        [4.56, 4.80, "आगे"],
+        [4.81, 4.98, "बढ़ती"],
+    ]
+    hm = phase5a_voiceover.hearing_match(beat_text, stray_prefix_words)
+    assert hm["start"] >= 2.05, f"Stray prefix word must not pull start backward! got {hm['start']}"
+    trimmed_line, line_cut = phase5a_voiceover.cut_to_line(pcm, rate, hm, text=beat_text, words=stray_prefix_words)
+    assert line_cut >= 1.5 and len(trimmed_line) < len(pcm)
+
+    # --- Fix #2D: Sanity retry guard for excessive prefix cut or abnormal kept duration ---
+    assert phase5a_voiceover.trim_sanity_problem(beat_text, sliced_pcm, rate, prefix_cut_s=12.0) is not None
+    short_pcm = pcm[: int(0.4 * rate)]
+    assert phase5a_voiceover.trim_sanity_problem(beat_text, short_pcm, rate, prefix_cut_s=0.0) is not None
+    assert phase5a_voiceover.trim_sanity_problem(beat_text, pcm, rate, prefix_cut_s=0.5) is None
+
+    # --- Fix #3: ambient_effect key lookup in phase5b_render_cpu.py ---
+    seen_ambients: list[str] = []
+    img_path = tmp / "p_0001.png"
+    from PIL import Image  # noqa: E402
+    Image.new("RGB", (600, 900), (40, 80, 120)).save(img_path)
+    sb_rain = {
+        "chapter_number": 1,
+        "chapter_id": "ch_0001",
+        "ambient_effect": "rain",
+        "beats": [
+            {
+                "beat_id": "b_0001",
+                "panel_ids": ["p_0001"],
+                "narration": "बारिश में वह अकेला खड़ा है।",
+                "emotion": "calm",
+                "preset": {"name": "hold", "params": {}},
+                "transition_in": {"name": "cut", "duration": 0.0},
+            }
+        ],
+    }
+    tl_rain = [{"beat_id": "b_0001", "duration_ms": 200, "start_ms": 0}]
+    orig_ambient = phase5b_render_cpu._apply_continuous_ambient
+    old_ctx = dict(phase5b_render_cpu._W_CTX)
+    fake_ffmpeg = tmp / "fake_ffmpeg.py"
+    with patch.object(
+        phase5b_render_cpu,
+        "_apply_continuous_ambient",
+        side_effect=lambda frame_rgb, amb, gt: (seen_ambients.append(amb), orig_ambient(frame_rgb, amb, gt))[1],
+    ):
+        class _FakeProc:
+            def __init__(self):
+                self.stdin = io.BytesIO()
+                self.returncode = 0
+            def wait(self):
+                return 0
+        phase5b_render_cpu._W_CTX = {
+            "storyboard": sb_rain,
+            "timeline_beats": tl_rain,
+            "panels_by_id": {"p_0001": {"image_path": "p_0001.png"}},
+            "job_dir": str(tmp),
+            "ffmpeg": str(fake_ffmpeg),
+            "total_frames": 6,
+        }
+        try:
+            with patch.object(phase5b_render_cpu.subprocess, "Popen", return_value=_FakeProc()):
+                phase5b_render_cpu._render_beat_range_worker((0, 1, str(tmp / "c1.mp4")))
+        finally:
+            phase5b_render_cpu._W_CTX = old_ctx
+    assert seen_ambients and all(a == "rain" for a in seen_ambients), f"Expected 'rain' ambient, got {seen_ambients}"
+
+    # --- Fix #4: Default streaming curl.exe -T upload + urllib fallback ---
+    job_tar = tmp / "job.tar"
+    job_tar.write_bytes(b"FAKE_TAR_BYTES")
+    curl_cmds: list[list[str]] = []
+
+    def _fake_post(svc, method, payload, tok):
+        if method == "StartBlobUpload":
+            return {"createUrl": "https://upload.example/blob", "token": "blobtok"}
+        return {"ok": True}
+
+    def _fake_subproc_run(cmd, **kwargs):
+        curl_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="\n200\n", stderr="")
+
+    with patch.object(prepare_kaggle_voice_job, "_kaggle_post", side_effect=_fake_post), \
+         patch.object(prepare_kaggle_voice_job.shutil, "which", return_value="C:\\Windows\\System32\\curl.exe"), \
+         patch.object(prepare_kaggle_voice_job.subprocess, "run", side_effect=_fake_subproc_run):
+        res_curl = prepare_kaggle_render_job.push_render_dataset(job_tar, "oceanhave/demo-render", token="KGAT_dummy")
+    assert res_curl["status"] == "uploaded"
+    assert curl_cmds and "-T" in curl_cmds[0] and "--max-time" in curl_cmds[0] and "600" in curl_cmds[0] and "--retry" in curl_cmds[0]
+
+    urllib_calls: list[str] = []
+    with patch.object(prepare_kaggle_voice_job, "_kaggle_post", side_effect=_fake_post), \
+         patch.object(prepare_kaggle_voice_job.shutil, "which", return_value=None), \
+         patch.object(prepare_kaggle_voice_job, "_upload_blob_urllib", side_effect=lambda url, d, fn: urllib_calls.append(fn)):
+        prepare_kaggle_voice_job._kaggle_push_dataset_files("oceanhave", "demo", {"job.tar": job_tar}, "KGAT_dummy", "n")
+    assert urllib_calls == ["job.tar"], f"Expected urllib fallback when curl missing, got {urllib_calls}"
+
+    # --- Fix #5: Duplicate 'Chapter N -' prefix stripping in assemble_episode.py ---
+    assert assemble_episode.normalize_chapter_title("Chapter 1 - The Beginning of the Paywall (Part 1)") == "The Beginning of the Paywall (Part 1)"
+    assert assemble_episode.normalize_chapter_title("Chapter 2 - Chapter 1 - Test") == "Test"
+    assert assemble_episode.normalize_chapter_title("Ch. 3: Subway Chaos") == "Subway Chaos"
+    assert assemble_episode.normalize_chapter_title("Chapter 2") == ""
+    assert assemble_episode.normalize_chapter_title("Prologue - Three Ways") == "Prologue - Three Ways"
+
+
 def main() -> int:
     _test_watermark_placement()
     _test_romcom_genre_adaptation()
@@ -584,7 +748,12 @@ def main() -> int:
         _test_internal_phase_a_packaging(tmp)
         _test_episodes_and_mega_compilation(tmp)
         _test_problem1_batching_auth_and_option_a(tmp)
-    print("ALL PHASE 8 TESTS PASSED: top-right watermark, Ep1/Ep2/Mega single color-matched outro, CH 1-6 badge, timestamps, batching, auth dataset, Option A status, and Romcom theme.")
+        _test_fixes_2_to_7(tmp)
+    print(
+        "ALL PHASE 8 TESTS PASSED: top-right watermark, Ep1/Ep2/Mega single color-matched outro, CH 1-6 badge, "
+        "timestamps, duplicate Chapter prefix strip, batching, auth dataset, Option A status, calibration leak guards, "
+        "ambient_effect, curl streaming upload, and Romcom theme."
+    )
     return 0
 
 

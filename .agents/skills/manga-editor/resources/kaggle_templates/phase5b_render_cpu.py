@@ -903,7 +903,7 @@ def _render_beat_range_worker(task: tuple[int, int, str]) -> str:
     timeline_beats = _W_CTX["timeline_beats"]
     panels_by_id = _W_CTX["panels_by_id"]
     job_dir = Path(_W_CTX["job_dir"])
-    ambient = storyboard.get("ambient") or "dust"
+    ambient = storyboard.get("ambient_effect") or storyboard.get("ambient") or "dust"
     ffmpeg = _W_CTX["ffmpeg"]
     total_beats = len(storyboard["beats"])
     total_frames = _W_CTX["total_frames"]

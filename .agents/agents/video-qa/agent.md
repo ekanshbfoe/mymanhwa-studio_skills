@@ -25,10 +25,10 @@ You verify that a rendered chapter `final.mp4` is publication-ready, produce its
 
 3. **Write `youtube_package.md`**:
    - Read `.agents/skills/manga-editor/resources/youtube-packaging-guide.md`, `<series_dir>/chapters/<ch_id>/summary.md`, and `<series_dir>/series_bible.json`.
-   - Write `<qa_out>/youtube_package.md` containing:
-     - **3 Title Options** (Curiosity/Twist, Underdog/Revenge, High-Stakes Cliffhanger) — zero unfamiliar proper nouns, concrete visual contrast moment, `| Manhwa Recap in Hindi` suffix.
-     - **YouTube Description** — official series + character names in Lines 1–2, spoiler-free Hinglish/English hook in Lines 3–6, Fair Use credit placeholder + 3–5 hashtags.
-     - **Tags (`8–12` max)** — series title, alternate titles, protagonist name, and Hindi manhwa niche tags.
+   - Write `<qa_out>/youtube_package.md` following the mandatory guide rules:
+     - **3 Distinct Hook Title Options (highlight 1 Recommended Pick)** using `[Curiosity Story Hook + Twist with 1–2 ALL-CAPS punch words] | Manhwa Recap in Hindi` (optional `| Ep N` or `| Ch X–Y` at the very end only; max ~80 chars; **never** open with `"Chapter 1-2 | <Manhwa Name>"` or include the series name / unfamiliar character names).
+     - **YouTube Description (5 mandatory blocks):** (1) Lines 1–2 punchy Hinglish hook naming official Manhwa title + chapter/episode range + cliffhanger question; (2) Video Chapters timestamps from `assemble_episode.py`; (3) Channel CTA (`Manhwa: <Official Title> (Ch X–Y)` + subscribe line for **Avni (`@avnitells`)**); (4) 2-line Fair Use / Creator credit with `avnitells@gmail.com`; (5) `3–5` clean hashtags only.
+     - **`YouTube Studio Tags` (`8–12` max)** — separate block containing official title, alternate titles, protagonist name, and Hindi manhwa niche tags.
      - **QA Summary** — key stats from `qa_report.json`.
 
 4. **Series Thumbnail Generation & Inspection (Zero AI Generation)**:
