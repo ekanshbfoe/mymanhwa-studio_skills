@@ -18,6 +18,8 @@ from pathlib import Path
 
 KAGGLE_API = "https://api.kaggle.com/v1"
 ACTIVE_SESSION_STATES = frozenset({"QUEUED", "RUNNING", "CANCEL_REQUESTED"})
+AUTH_DATASET_SLUG = "manga-editor-kaggle-auth"
+CACHE_DATASET_SLUG = "manga-editor-drama3-cache"
 
 
 def normalize_session_status(raw: dict | None) -> str:
@@ -147,7 +149,7 @@ def get_kernel_session_status(user: str, kernel_slug: str, token: str) -> tuple[
             token,
         )
     except urllib.error.HTTPError as exc:
-        if exc.code == 404:
+        if exc.code in (403, 404):
             return "NONE", {}
         raise
     return normalize_session_status(raw), raw
@@ -195,10 +197,12 @@ def cmd_push(args: argparse.Namespace) -> int:
         time.sleep(2)
 
     ds_sources = list(meta.get("dataset_sources", []))
-    cache_ds = (meta.get("cache_dataset") or "").strip()
-    if cache_ds and cache_ds not in ds_sources and dataset_exists(cache_ds, token):
-        ds_sources.append(cache_ds)
+    for meta_key in ("cache_dataset", "auth_dataset"):
+        extra_ds = (meta.get(meta_key) or "").strip()
+        if extra_ds and extra_ds not in ds_sources and dataset_exists(extra_ds, token):
+            ds_sources.append(extra_ds)
 
+    enable_gpu = bool(meta.get("enable_gpu", True))
     payload = {
         "slug": full_slug,
         "newTitle": meta.get("title", slug_only),
@@ -206,17 +210,18 @@ def cmd_push(args: argparse.Namespace) -> int:
         "language": "python",
         "kernelType": "script",
         "isPrivate": bool(meta.get("is_private", True)),
-        "enableGpu": bool(meta.get("enable_gpu", True)),
+        "enableGpu": enable_gpu,
         "enableTpu": bool(meta.get("enable_tpu", False)),
         "dockerImagePinningType": None,
         "enableInternet": bool(meta.get("enable_internet", True)),
         "datasetDataSources": ds_sources,
-        "kernelDataSources": [],
+        "kernelDataSources": list(meta.get("kernel_sources", [])),
         "competitionDataSources": [],
         "modelDataSources": [],
         "categoryIds": [],
-        "machineShape": meta.get("machine_shape", "NvidiaTeslaT4"),
     }
+    if enable_gpu:
+        payload["machineShape"] = meta.get("machine_shape", "NvidiaTeslaT4")
     res = _kaggle_post("kernels.KernelsApiService", "SaveKernel", payload, token)
     if res.get("error"):
         print(f"ERROR: Kaggle SaveKernel rejected push: {res['error']}", file=sys.stderr)
@@ -236,16 +241,42 @@ if str(SCRIPT_DIR) not in sys.path:
 from schemas import StoryboardDoc, TimelineDoc  # noqa: E402
 
 
+def _compress_inline_b64(payload: object) -> str:
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return "z:" + base64.b64encode(zlib.compress(raw, 9)).decode("ascii")
+
+
 def cmd_package(args: argparse.Namespace) -> int:
-    storyboard_path: Path = args.storyboard
-    if not storyboard_path.is_file():
-        print(f"ERROR: storyboard not found: {storyboard_path}", file=sys.stderr)
+    sb_paths: list[Path] = []
+    if args.storyboard is not None:
+        sb_paths.append(args.storyboard)
+    for p in getattr(args, "storyboards", None) or []:
+        if p not in sb_paths:
+            sb_paths.append(p)
+    if not sb_paths:
+        print("ERROR: pass --storyboard PATH or --storyboards PATH [PATH ...]", file=sys.stderr)
         return 1
 
-    raw_sb = storyboard_path.read_text(encoding="utf-8-sig")
-    sb_data = json.loads(raw_sb)
-    sb_model = StoryboardDoc.model_validate(sb_data)
+    sb_list: list[dict] = []
+    seen_ch_ids: set[str] = set()
+    primary_model: StoryboardDoc | None = None
+    total_beats = 0
+    for sb_path in sb_paths:
+        if not sb_path.is_file():
+            print(f"ERROR: storyboard not found: {sb_path}", file=sys.stderr)
+            return 1
+        sb_data = json.loads(sb_path.read_text(encoding="utf-8-sig"))
+        sb_model = StoryboardDoc.model_validate(sb_data)
+        if sb_model.chapter_id in seen_ch_ids:
+            print(f"ERROR: duplicate chapter_id {sb_model.chapter_id!r} in --storyboards", file=sys.stderr)
+            return 1
+        seen_ch_ids.add(sb_model.chapter_id)
+        if primary_model is None:
+            primary_model = sb_model
+        total_beats += len(sb_model.beats)
+        sb_list.append(sb_data)
 
+    assert primary_model is not None
     if not args.template.is_file():
         print(f"ERROR: template not found: {args.template}", file=sys.stderr)
         return 1
@@ -253,16 +284,21 @@ def cmd_package(args: argparse.Namespace) -> int:
         print(f"ERROR: catalog not found: {args.catalog}", file=sys.stderr)
         return 1
 
-    sb_b64 = "z:" + base64.b64encode(zlib.compress(json.dumps(sb_data, ensure_ascii=False).encode("utf-8"), 9)).decode("ascii")
+    sb_b64 = _compress_inline_b64(sb_list[0])
+    sbs_b64 = _compress_inline_b64(sb_list)
     catalog_data = json.loads(args.catalog.read_text(encoding="utf-8-sig"))
-    cat_b64 = "z:" + base64.b64encode(zlib.compress(json.dumps(catalog_data, ensure_ascii=False).encode("utf-8"), 9)).decode("ascii")
+    cat_b64 = _compress_inline_b64(catalog_data)
 
     src = args.template.read_text(encoding="utf-8")
     if "__INLINE_STORYBOARD_B64__" not in src or "__INLINE_CATALOG_B64__" not in src:
         print("ERROR: template missing inline B64 placeholders", file=sys.stderr)
         return 1
 
-    rendered = src.replace("__INLINE_STORYBOARD_B64__", sb_b64).replace("__INLINE_CATALOG_B64__", cat_b64)
+    rendered = (
+        src.replace("__INLINE_STORYBOARD_B64__", sb_b64)
+        .replace("__INLINE_STORYBOARDS_B64__", sbs_b64)
+        .replace("__INLINE_CATALOG_B64__", cat_b64)
+    )
     if args.hold_seconds is not None:
         rendered = rendered.replace(
             'HOLD_IDLE_SECONDS = int(os.environ.get("HOLD_IDLE_SECONDS", "0"))',
@@ -283,29 +319,51 @@ def cmd_package(args: argparse.Namespace) -> int:
             'STATUS_DATASET_REF = os.environ.get("STATUS_DATASET_REF", "").strip()',
             f'STATUS_DATASET_REF = os.environ.get("STATUS_DATASET_REF", "{args.status_dataset}").strip()',
         )
+    if getattr(args, "dry_synth", False):
+        rendered = rendered.replace(
+            'DRY_SYNTH = os.environ.get("MANGA_DRY_SYNTH", "0").strip().lower() in ("1", "true", "yes")',
+            'DRY_SYNTH = os.environ.get("MANGA_DRY_SYNTH", "1").strip().lower() in ("1", "true", "yes")',
+        )
 
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     job_script = out_dir / "phase5a_voiceover_job.py"
     job_script.write_text(rendered, encoding="utf-8")
-    (out_dir / "storyboard.json").write_text(json.dumps(sb_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    (out_dir / "storyboard.json").write_text(json.dumps(sb_list[0], ensure_ascii=False, indent=2), encoding="utf-8")
+    sb_dir = out_dir / "storyboards"
+    sb_dir.mkdir(parents=True, exist_ok=True)
+    for sb_item in sb_list:
+        (sb_dir / f"{sb_item['chapter_id']}_storyboard.json").write_text(
+            json.dumps(sb_item, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
 
     owner_slug = args.kaggle_user or "oceanhave"
     datasets = list(args.dataset_sources or [f"{owner_slug}/jumbo-speechcpp-cuda75"])
+    tok_for_lookup: str | None = None
+    try:
+        tok_for_lookup = _resolve_kaggle_token(args.token)
+    except Exception:
+        tok_for_lookup = None
+
     cache_ds = ""
     if not args.no_cache:
-        cache_ds = (args.cache_dataset or f"{owner_slug}/manga-editor-drama3-cache").strip()
+        cache_ds = (args.cache_dataset or f"{owner_slug}/{CACHE_DATASET_SLUG}").strip()
         if args.cache_dataset:
             if cache_ds not in datasets:
                 datasets.append(cache_ds)
-        else:
-            try:
-                tok = _resolve_kaggle_token(args.token)
-                if dataset_exists(cache_ds, tok) and cache_ds not in datasets:
-                    datasets.append(cache_ds)
-            except Exception:
-                pass
+        elif tok_for_lookup and dataset_exists(cache_ds, tok_for_lookup) and cache_ds not in datasets:
+            datasets.append(cache_ds)
 
+    auth_ds = ""
+    if not getattr(args, "no_auth", False):
+        auth_ds = (getattr(args, "auth_dataset", "") or f"{owner_slug}/{AUTH_DATASET_SLUG}").strip()
+        if getattr(args, "auth_dataset", ""):
+            if auth_ds not in datasets:
+                datasets.append(auth_ds)
+        elif tok_for_lookup and dataset_exists(auth_ds, tok_for_lookup) and auth_ds not in datasets:
+            datasets.append(auth_ds)
+
+    enable_gpu = not getattr(args, "no_gpu", False)
     metadata = {
         "id": f"{args.kaggle_user}/{args.kernel_slug}" if args.kaggle_user else args.kernel_slug,
         "title": args.kernel_slug,
@@ -313,21 +371,27 @@ def cmd_package(args: argparse.Namespace) -> int:
         "language": "python",
         "kernel_type": "script",
         "is_private": True,
-        "enable_gpu": True,
+        "enable_gpu": enable_gpu,
         "enable_tpu": False,
         "enable_internet": True,
-        "machine_shape": "NvidiaTeslaT4",
         "dataset_sources": datasets,
         "cache_dataset": cache_ds,
+        "auth_dataset": auth_ds,
     }
+    if enable_gpu:
+        metadata["machine_shape"] = "NvidiaTeslaT4"
     (out_dir / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
     print(
         json.dumps(
             {
                 "status": "packaged",
-                "chapter_id": sb_model.chapter_id,
-                "beats": len(sb_model.beats),
+                "chapter_id": primary_model.chapter_id,
+                "chapter_ids": [s["chapter_id"] for s in sb_list],
+                "chapters_count": len(sb_list),
+                "beats": len(primary_model.beats),
+                "total_beats": total_beats,
+                "enable_gpu": enable_gpu,
                 "job_script": str(job_script),
                 "kernel_metadata": str(out_dir / "kernel-metadata.json"),
                 "dataset_sources": datasets,
@@ -420,7 +484,7 @@ def _kaggle_download_file(owner: str, slug: str, file_name: str, token: str) -> 
         with urllib.request.urlopen(req, timeout=60) as resp:
             return resp.read()
     except urllib.error.HTTPError as exc:
-        if exc.code in (400, 404):
+        if exc.code in (400, 403, 404):
             return None
         raise
 
@@ -576,7 +640,6 @@ def read_two_way_status(
         return {"session_state": "unknown", "event": "not_ready", "chapters": {}, "pulled": []}
     st_data = json.loads(raw.decode("utf-8-sig"))
     if pull_dir is not None:
-        voice_bytes = _kaggle_download_file(owner, slug, "narrator_female.voice.gguf", tok)
         for ch_id, ch_info in st_data.get("chapters", {}).items():
             if ch_info.get("state") == "completed":
                 dst_ch = pull_dir / ch_id
@@ -587,10 +650,45 @@ def read_two_way_status(
                         data = _kaggle_download_file(owner, slug, fname, tok)
                         if data:
                             (dst_ch / dst_name).write_bytes(data)
-                if voice_bytes:
-                    (dst_ch / "narrator_female.voice.gguf").write_bytes(voice_bytes)
                 pulled.append(ch_id)
     return {**st_data, "pulled": pulled}
+
+
+def sync_auth_dataset(
+    kaggle_user: str = "oceanhave",
+    dataset_slug: str = AUTH_DATASET_SLUG,
+    access_token_path: Path | None = None,
+    token: str | None = None,
+) -> dict:
+    """Upload local Kaggle access_token once to a strictly private Kaggle Dataset."""
+    tok = _resolve_kaggle_token(token, access_token_path=access_token_path)
+    owner = (kaggle_user or "oceanhave").strip()
+    slug = (dataset_slug or AUTH_DATASET_SLUG).strip()
+    res = _kaggle_push_dataset_files(
+        owner,
+        slug,
+        {"access_token": (tok.strip() + "\n").encode("utf-8")},
+        tok,
+        "sync-auth: private access_token",
+    )
+    return {
+        "status": "synced",
+        "dataset": f"{owner}/{slug}",
+        "is_private": True,
+        "files": ["access_token"],
+        "upload_result": res,
+    }
+
+
+def cmd_sync_auth(args: argparse.Namespace) -> int:
+    res = sync_auth_dataset(
+        kaggle_user=args.kaggle_user,
+        dataset_slug=args.dataset_slug,
+        access_token_path=args.access_token,
+        token=args.token,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -721,8 +819,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    pkg = sub.add_parser("package", help="Embed storyboard.json + audio catalog into a ready-to-push Kaggle script.")
-    pkg.add_argument("--storyboard", required=True, type=Path, help="Path to validated storyboard.json.")
+    pkg = sub.add_parser("package", help="Embed 1+ storyboards + audio catalog into a ready-to-push Kaggle script.")
+    pkg.add_argument("--storyboard", type=Path, default=None, help="Path to validated primary storyboard.json.")
+    pkg.add_argument("--storyboards", nargs="+", type=Path, default=None, help="Batch 2+ validated storyboards into one GPU job.")
     pkg.add_argument("--out-dir", required=True, type=Path, help="Output directory for generated Kaggle job files.")
     pkg.add_argument("--template", type=Path, default=DEFAULT_TEMPLATE, help="Path to phase5a_voiceover.py template.")
     pkg.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG, help="Path to audio-catalog.json.")
@@ -740,8 +839,19 @@ def build_parser() -> argparse.ArgumentParser:
     pkg.add_argument("--status-dataset", default="", help="Optional default STATUS_DATASET_REF (<owner>/<slug>).")
     pkg.add_argument("--cache-dataset", default="", help="Optional Drama 3 + voice cache dataset (<owner>/manga-editor-drama3-cache).")
     pkg.add_argument("--no-cache", action="store_true", help="Do not auto-attach Drama 3 cache dataset.")
-    pkg.add_argument("--token", default=None, help="Optional Kaggle Bearer token for cache dataset lookup.")
+    pkg.add_argument("--auth-dataset", default="", help="Optional private Kaggle auth dataset (<owner>/manga-editor-kaggle-auth).")
+    pkg.add_argument("--no-auth", action="store_true", help="Do not auto-attach private Kaggle auth dataset.")
+    pkg.add_argument("--no-gpu", action="store_true", help="Package as CPU-only notebook (0 GPU quota, e.g. for dry-synth verification).")
+    pkg.add_argument("--dry-synth", action="store_true", help="Bake MANGA_DRY_SYNTH=1 default into packaged script.")
+    pkg.add_argument("--token", default=None, help="Optional Kaggle Bearer token for cache/auth dataset lookup.")
     pkg.set_defaults(func=cmd_package)
+
+    sa = sub.add_parser("sync-auth", help="Upload local ~/.kaggle/access_token once into private <owner>/manga-editor-kaggle-auth.")
+    sa.add_argument("--kaggle-user", default="oceanhave", help="Kaggle owner username.")
+    sa.add_argument("--dataset-slug", default=AUTH_DATASET_SLUG, help="Private auth dataset slug.")
+    sa.add_argument("--access-token", type=Path, default=None, help="Optional local access_token path (defaults to ~/.kaggle/access_token).")
+    sa.add_argument("--token", default=None, help="Optional Kaggle Bearer API token.")
+    sa.set_defaults(func=cmd_sync_auth)
 
     ver = sub.add_parser("verify", help="Verify downloaded Kaggle Phase 5A outputs and run validate_stage.py --stage timeline.")
     ver.add_argument("--out-dir", required=True, type=Path, help="Directory containing downloaded Kaggle outputs.")

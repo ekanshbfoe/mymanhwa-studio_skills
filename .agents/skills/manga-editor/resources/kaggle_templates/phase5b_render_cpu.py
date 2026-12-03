@@ -87,11 +87,15 @@ def find_ffmpeg() -> tuple[str, str]:
     return ffmpeg, ffprobe or ""
 
 
-def _find_input_file(name: str, job_dir: Path) -> Path | None:
+def _find_input_file(name: str, job_dir: Path, chapter_id: str = "") -> Path | None:
     cand = job_dir / name
     if cand.is_file():
         return cand
     if os.path.isdir("/kaggle/input"):
+        if chapter_id:
+            ch_matches = sorted(glob.glob(f"/kaggle/input/**/{chapter_id}/{name}", recursive=True))
+            if ch_matches and Path(ch_matches[0]).is_file():
+                return Path(ch_matches[0])
         matches = sorted(glob.glob(f"/kaggle/input/**/{name}", recursive=True))
         if matches and Path(matches[0]).is_file():
             return Path(matches[0])
@@ -140,7 +144,12 @@ def unpack_or_locate_job(job_dir: Path | None = None) -> Path:
                 raise FileNotFoundError("Render job not found in /kaggle/input/** (expected STAMP+storyboard or job.tar)")
 
             if job_stamps:
-                target = Path(job_stamps[0]).parent
+                src_dir = Path(job_stamps[0]).parent
+                target.mkdir(parents=True, exist_ok=True)
+                for item in src_dir.iterdir():
+                    dst_item = target / item.name
+                    if not dst_item.exists():
+                        dst_item.symlink_to(item, target_is_directory=item.is_dir())
             else:
                 target.mkdir(parents=True, exist_ok=True)
                 tar_path = tar_matches[0]
@@ -166,10 +175,17 @@ def unpack_or_locate_job(job_dir: Path | None = None) -> Path:
             log(f"extracted cached shared_assets from {shared_tars[0]}")
 
         # Cloud-to-cloud handoff: ensure voice.wav & timeline.json exist in target when attached via kernelDataSources
+        sb_path = target / "storyboard.json"
+        ch_id = ""
+        if sb_path.is_file():
+            try:
+                ch_id = str(json.loads(sb_path.read_text(encoding="utf-8-sig")).get("chapter_id") or "")
+            except Exception:
+                ch_id = ""
         for needed in ("voice.wav", "timeline.json"):
             dst = target / needed
             if not dst.is_file():
-                src = _find_input_file(needed, target)
+                src = _find_input_file(needed, target, chapter_id=ch_id)
                 if src is not None:
                     try:
                         dst.symlink_to(src)

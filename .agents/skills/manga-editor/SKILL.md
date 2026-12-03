@@ -46,7 +46,7 @@ Invoke scripts deterministically (`run_script` / `python .agents/skills/manga-ed
 | `apply_curation.py` | Transfer gutter text & renumber panels | `--work-dir --curation` |
 | `validate_stage.py` | Validate JSON stages against Pydantic schemas | `--stage --file` |
 | `apply_memory_delta.py` | Update `series_bible.json` & 3-tier memory | `--series --delta` |
-| `prepare_kaggle_voice_job.py` | Package/guard/enqueue/verify Phase 5A TTS | `[package\|guard\|push\|enqueue\|status\|verify]` |
+| `prepare_kaggle_voice_job.py` | Package/guard/push/enqueue/auth/verify Phase 5A TTS | `[package\|guard\|push\|enqueue\|status\|sync-auth\|verify]` |
 | `prepare_kaggle_render_job.py` | Sync shared assets + package lossless WebP CPU render + verify MP4 | `[sync-assets\|package\|verify]` |
 | `assemble_episode.py` | Lossless merge + single color-matched outro + timestamps | `--series-dir --range --out [--episode] [--badge]` |
 | `qa_video.py` | Check 1080p, sync, LUFS, 6 frames & memory gate | `--video --timeline --series-dir --out-dir` |
@@ -91,8 +91,11 @@ Run **directly in the main conversation** (no subagents):
 
 ### Step 4: Cloud Dual T4 Voiceover (`prepare_kaggle_voice_job.py`)
 
-1. Package `storyboard.json`: `python .agents/skills/manga-editor/scripts/prepare_kaggle_voice_job.py package --storyboard "<work_dir>/storyboard.json" --out-dir "<work_dir>/kaggle_pkg" --kaggle-user "<kaggle_user>"` (auto-attaches `<user>/manga-editor-drama3-cache` with Q5_K + `narrator_female.voice.gguf` + `outro_signoff.wav` when available, falling back to `/tmp` download; supports `--hold-seconds 300`).
-2. Run `prepare_kaggle_voice_job.py guard` / `push` (`{}` from `GetKernelSessionStatus` = `QUEUED` — never push duplicate GPU jobs). Download `timeline.json`, `outro_signoff.wav`, and `report.json` (plus optional `voice.wav`; always skip `beats/*.wav`) into `<work_dir>/voice_out/` and run `verify`.
+1. **One-Time Cloud Auth & Model Cache (0 GPU quota):** Sync local `~/.kaggle/access_token` once to private `<user>/manga-editor-kaggle-auth` via `prepare_kaggle_voice_job.py sync-auth --kaggle-user "<kaggle_user>"` (checked at `/kaggle/input/manga-editor-kaggle-auth/access_token` before Kaggle Secrets), and run `cache_drama3_model_cpu.py` on Kaggle CPU to pack `Drama-35B-A3B-v3-Q5_K.gguf` + `narrator_female.voice.gguf` + `outro_signoff.wav` into `<user>/manga-editor-drama3-cache`.
+2. **Batch Multi-Chapter Push or Enqueue:** When 2+ storyboards are ready up front, pass `--storyboards ch0.json ch1.json ...` to load Drama 3 + `narrator_female.voice.gguf` ONCE in a single Dual T4 session writing every chapter to `/kaggle/working/outputs/ch_NNNN/`:
+   `python .agents/skills/manga-editor/scripts/prepare_kaggle_voice_job.py package --storyboards "<ch0>/storyboard.json" "<ch1>/storyboard.json" --out-dir "<work_dir>/kaggle_pkg" --kaggle-user "<kaggle_user>" --hold-seconds 300 --queue-dataset "<kaggle_user>/manga-editor-voice-queue" --status-dataset "<kaggle_user>/manga-editor-voice-status"`
+   If a warm GPU session is already active in its 5-min hold, push only the new chapter with `prepare_kaggle_voice_job.py enqueue` (`Option A` status pings upload only lightweight `status.json` + `timeline.json` + `report.json`—never `.wav` files; finished `voice.wav` + `timeline.json` stay in `/kaggle/working/outputs/ch_NNNN/` for direct cloud-to-cloud handoff).
+3. Run `prepare_kaggle_voice_job.py guard` / `push` (`{}` from `GetKernelSessionStatus` = `QUEUED` — never push duplicate GPU jobs). Download `timeline.json`, `outro_signoff.wav`, and `report.json` (plus optional `voice.wav`; always skip `beats/*.wav`) into `<work_dir>/voice_out/` and run `verify`.
 
 ### Step 5: Audio Mix & Clean Chapter Render (`prepare_kaggle_render_job.py`)
 

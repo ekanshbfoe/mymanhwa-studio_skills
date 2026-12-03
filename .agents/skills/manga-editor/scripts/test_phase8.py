@@ -23,6 +23,8 @@ for p in (SCRIPT_DIR, TEMPLATES_DIR):
 
 import assemble_episode  # noqa: E402
 import build_thumbnail  # noqa: E402
+import cache_drama3_model_cpu  # noqa: E402
+import phase5a_voiceover  # noqa: E402
 import phase5b_render_cpu  # noqa: E402
 import prepare_kaggle_render_job  # noqa: E402
 import prepare_kaggle_voice_job  # noqa: E402
@@ -462,6 +464,117 @@ def _test_episodes_and_mega_compilation(tmp: Path) -> None:
     assert {"ep_0001", "ep_0002", "comp_ch_0001_0006"}.issubset(set(bible_obj.episodes.keys()))
 
 
+def _test_problem1_batching_auth_and_option_a(tmp: Path) -> None:
+    """Verify multi-storyboard batching, priority private auth dataset lookup, and Option A lightweight status."""
+    # 1. Priority auth resolution: /kaggle/input/manga-editor-kaggle-auth/access_token beats env & generic inputs
+    k_in = tmp / "kaggle_input"
+    auth_dir = k_in / "manga-editor-kaggle-auth"
+    other_dir = k_in / "other-ds"
+    auth_dir.mkdir(parents=True, exist_ok=True)
+    other_dir.mkdir(parents=True, exist_ok=True)
+    (other_dir / "access_token").write_text("KGAT_dummy_other\n", encoding="utf-8")
+    (auth_dir / "access_token").write_text("KGAT_dummy_auth_ds\n", encoding="utf-8")
+
+    with patch.dict(os.environ, {"KAGGLE_API_TOKEN": "KGAT_dummy_env_should_lose"}, clear=False):
+        assert phase5a_voiceover.resolve_worker_kaggle_token(input_root=k_in) == "KGAT_dummy_auth_ds"
+        cred_tok, _, _, _ = cache_drama3_model_cpu.resolve_kaggle_creds(input_root=k_in)
+        assert cred_tok == "KGAT_dummy_auth_ds"
+
+        # Without priority dir, falls back cleanly to generic input token before env
+        (auth_dir / "access_token").unlink()
+        assert phase5a_voiceover.resolve_worker_kaggle_token(input_root=k_in) == "KGAT_dummy_other"
+        cred_tok2, _, _, _ = cache_drama3_model_cpu.resolve_kaggle_creds(input_root=k_in)
+        assert cred_tok2 == "KGAT_dummy_other"
+
+    # 2. Multi-storyboard packaging (--storyboards ch0.json ch1.json) + explicit auth/cache dataset attach
+    sb_list_paths: list[Path] = []
+    for ch_num in (0, 1):
+        p = tmp / f"sb_ch{ch_num}.json"
+        p.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "chapter_number": ch_num,
+                    "chapter_id": f"ch_{ch_num:04d}",
+                    "beats": [
+                        {
+                            "beat_id": "b_0001",
+                            "panel_ids": ["p_0001"],
+                            "narration": "यह कहानी काफी दिलचस्प है और यहीं से scene बदल जाता है।",
+                            "emotion": "calm",
+                            "voice": {"tone": "neutral", "pace": "normal", "intensity": 0.5},
+                            "preset": {"name": "hold", "params": {}},
+                            "transition_in": {"name": "cut", "duration": 0.0},
+                            "sfx": [],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        sb_list_paths.append(p)
+
+    batch_pkg = tmp / "batch_voice_pkg"
+    rc = prepare_kaggle_voice_job.main(
+        [
+            "package",
+            "--storyboards", str(sb_list_paths[0]), str(sb_list_paths[1]),
+            "--out-dir", str(batch_pkg),
+            "--kaggle-user", "oceanhave",
+            "--cache-dataset", "oceanhave/manga-editor-drama3-cache",
+            "--auth-dataset", "oceanhave/manga-editor-kaggle-auth",
+            "--hold-seconds", "300",
+        ]
+    )
+    assert rc == 0
+    b_meta = json.loads((batch_pkg / "kernel-metadata.json").read_text(encoding="utf-8"))
+    assert "oceanhave/manga-editor-drama3-cache" in b_meta["dataset_sources"]
+    assert "oceanhave/manga-editor-kaggle-auth" in b_meta["dataset_sources"]
+    assert (batch_pkg / "storyboards" / "ch_0000_storyboard.json").is_file()
+    assert (batch_pkg / "storyboards" / "ch_0001_storyboard.json").is_file()
+    script_txt = (batch_pkg / "phase5a_voiceover_job.py").read_text(encoding="utf-8")
+    assert "__INLINE_STORYBOARDS_B64__" not in script_txt
+    assert 'HOLD_IDLE_SECONDS = int(os.environ.get("HOLD_IDLE_SECONDS", "300"))' in script_txt
+
+    # 3. Option A TwoWayExchange: status upload MUST contain ONLY status.json + timeline.json + report.json (zero .wav/.gguf)
+    fake_ch_dir = tmp / "work_out" / "outputs" / "ch_0000"
+    fake_ch_dir.mkdir(parents=True, exist_ok=True)
+    (fake_ch_dir / "voice.wav").write_bytes(b"RIFF_HEAVY_WAV_BYTES")
+    (fake_ch_dir / "timeline.json").write_text('{"chapter_id": "ch_0000"}', encoding="utf-8")
+    (fake_ch_dir / "report.json").write_text('{"chapter_id": "ch_0000"}', encoding="utf-8")
+    fake_voice_gguf = tmp / "narrator_female.voice.gguf"
+    fake_voice_gguf.write_bytes(b"GGUF_VOICE")
+
+    uploaded_payloads: list[dict[str, bytes]] = []
+    ex = phase5a_voiceover.TwoWayExchange(
+        queue_ref="oceanhave/q-test",
+        status_ref="oceanhave/s-test",
+        transport_dir="",
+        token="KGAT_dummy_upload_test",
+    )
+    old_work = phase5a_voiceover.WORK_DIR
+    try:
+        phase5a_voiceover.WORK_DIR = tmp / "work_out"
+        with patch.object(ex, "_upload_kaggle_status", side_effect=lambda fm: uploaded_payloads.append(dict(fm))):
+            ex.mark_completed(
+                "ch_0000",
+                duration_s=12.3,
+                retries=0,
+                plain_fallbacks=0,
+                warnings_count=0,
+                ch_dir=fake_ch_dir,
+                voice_path=fake_voice_gguf,
+            )
+    finally:
+        phase5a_voiceover.WORK_DIR = old_work
+
+    assert len(uploaded_payloads) == 1
+    keys = set(uploaded_payloads[0].keys())
+    assert keys == {"status.json", "ch_0000_timeline.json", "ch_0000_report.json"}, f"Unexpected status keys: {keys}"
+    assert not any(k.endswith((".wav", ".gguf")) for k in keys)
+
+
 def main() -> int:
     _test_watermark_placement()
     _test_romcom_genre_adaptation()
@@ -470,7 +583,8 @@ def main() -> int:
         _test_kaggle_token_fallback(tmp)
         _test_internal_phase_a_packaging(tmp)
         _test_episodes_and_mega_compilation(tmp)
-    print("ALL PHASE 8 TESTS PASSED: top-right watermark, Ep1/Ep2/Mega single color-matched outro, CH 1-6 badge, timestamps, and Romcom theme.")
+        _test_problem1_batching_auth_and_option_a(tmp)
+    print("ALL PHASE 8 TESTS PASSED: top-right watermark, Ep1/Ep2/Mega single color-matched outro, CH 1-6 badge, timestamps, batching, auth dataset, Option A status, and Romcom theme.")
     return 0
 
 

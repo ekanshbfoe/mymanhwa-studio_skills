@@ -87,6 +87,7 @@ GPU_MARGIN = 0.03
 
 # Populated by prepare_kaggle_voice_job.py when running without an input dataset
 INLINE_STORYBOARD_B64 = "__INLINE_STORYBOARD_B64__"
+INLINE_STORYBOARDS_B64 = "__INLINE_STORYBOARDS_B64__"
 INLINE_CATALOG_B64 = "__INLINE_CATALOG_B64__"
 
 # Default fallback SFX/BGM catalog (overridden by INLINE_CATALOG_B64 or /kaggle/input/**/audio-catalog.json)
@@ -700,16 +701,49 @@ def _decode_inline_b64(val: str) -> dict:
     return json.loads(raw)
 
 
-def load_storyboard() -> dict:
-    files = sorted(glob.glob("/kaggle/input/**/storyboard.json", recursive=True))
-    if files:
-        return json.loads(Path(files[0]).read_text(encoding="utf-8-sig"))
+def load_storyboards() -> list[dict]:
+    """Load 1 or more ordered storyboards from mounted datasets, inline payload, or local workspace."""
+    loaded: list[dict] = []
+    seen_ids: set[str] = set()
+
+    def _add(obj: dict) -> None:
+        cid = str(obj.get("chapter_id") or "")
+        if cid and cid in seen_ids:
+            return
+        if cid:
+            seen_ids.add(cid)
+        loaded.append(obj)
+
+    for pat in ("/kaggle/input/**/storyboards/*.json", "./storyboards/*.json"):
+        for match in sorted(glob.glob(pat, recursive=True)):
+            if os.path.isfile(match):
+                _add(json.loads(Path(match).read_text(encoding="utf-8-sig")))
+
+    for match in sorted(glob.glob("/kaggle/input/**/storyboard.json", recursive=True)):
+        if os.path.isfile(match):
+            _add(json.loads(Path(match).read_text(encoding="utf-8-sig")))
+
+    if not INLINE_STORYBOARDS_B64.startswith("__INLINE_"):
+        items = _decode_inline_b64(INLINE_STORYBOARDS_B64)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    _add(item)
+
     if not INLINE_STORYBOARD_B64.startswith("__INLINE_"):
-        return _decode_inline_b64(INLINE_STORYBOARD_B64)
+        _add(_decode_inline_b64(INLINE_STORYBOARD_B64))
+
     local = Path("storyboard.json")
     if local.is_file():
-        return json.loads(local.read_text(encoding="utf-8-sig"))
-    raise FileNotFoundError("storyboard.json not found in /kaggle/input/** or INLINE_STORYBOARD_B64")
+        _add(json.loads(local.read_text(encoding="utf-8-sig")))
+
+    if not loaded:
+        raise FileNotFoundError("No storyboard.json found in /kaggle/input/**, INLINE_STORYBOARDS_B64, or ./")
+    return loaded
+
+
+def load_storyboard() -> dict:
+    return load_storyboards()[0]
 
 
 def load_catalog() -> dict:
@@ -794,12 +828,16 @@ async def ensure_female_voice(runner: Drama3Runner, asr, tmp_dir: Path) -> Path:
     existing = sorted(glob.glob("/kaggle/input/**/narrator_female.voice.gguf", recursive=True))
     if existing:
         shutil.copy2(existing[0], dest)
-        log_step("voice_loaded", source=existing[0])
+        REPORT["voice_cache_hit"] = True
+        log_step("voice_loaded", source=existing[0], cache_hit=True)
         return dest
 
     if dest.is_file():
-        log_step("voice_loaded", source=str(dest))
+        REPORT["voice_cache_hit"] = True
+        log_step("voice_loaded", source=str(dest), cache_hit=True)
         return dest
+
+    REPORT["voice_cache_hit"] = False
 
     best = None
     sample_prompt = f"[{VOICE_DESIGN}] {VOICE_CALIBRATION_TEXT}"
@@ -1068,10 +1106,21 @@ def _utc_iso(ts: float | None = None) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def resolve_worker_kaggle_token() -> str | None:
-    """Resolve Kaggle Bearer API token from env, Kaggle Secrets, or mounted input files."""
-    if os.environ.get("KAGGLE_API_TOKEN"):
-        return os.environ["KAGGLE_API_TOKEN"].strip()
+def resolve_worker_kaggle_token(input_root: str | Path = "/kaggle/input") -> str | None:
+    """Resolve Kaggle token: /kaggle/input/manga-editor-kaggle-auth -> any input token -> Secrets -> env."""
+    root = Path(input_root)
+    priority_file = root / "manga-editor-kaggle-auth" / "access_token"
+    if priority_file.is_file():
+        tok = priority_file.read_text(encoding="utf-8-sig").strip()
+        if tok:
+            return tok
+    if root.is_dir():
+        for pat in (f"{root}/**/access_token", f"{root}/**/kaggle_token"):
+            for match in sorted(glob.glob(pat, recursive=True)):
+                if os.path.isfile(match):
+                    tok = Path(match).read_text(encoding="utf-8-sig").strip()
+                    if tok:
+                        return tok
     try:
         from kaggle_secrets import UserSecretsClient  # type: ignore
 
@@ -1080,12 +1129,8 @@ def resolve_worker_kaggle_token() -> str | None:
             return str(secret).strip()
     except Exception:
         pass
-    for pat in ("/kaggle/input/**/kaggle_token", "/kaggle/input/**/access_token"):
-        for match in sorted(glob.glob(pat, recursive=True)):
-            if os.path.isfile(match):
-                tok = Path(match).read_text(encoding="utf-8").strip()
-                if tok:
-                    return tok
+    if os.environ.get("KAGGLE_API_TOKEN"):
+        return os.environ["KAGGLE_API_TOKEN"].strip()
     return None
 
 
@@ -1139,7 +1184,7 @@ class TwoWayExchange:
                 raw_bytes=True,
             )
         except urllib.error.HTTPError as exc:
-            if exc.code in (400, 404):
+            if exc.code in (400, 403, 404):
                 return None
             raise
 
@@ -1188,16 +1233,15 @@ class TwoWayExchange:
             REPORT["warnings"].append(f"status push warning: {res['error']}")
 
     def register_chapter_outputs(self, chapter_id: str, ch_dir: Path, voice_path: Path | None = None) -> None:
+        # Option A: Kaggle status updates stay strictly lightweight (status.json + timeline.json + report.json);
+        # heavy voice.wav & narrator_female.voice.gguf stay in /kaggle/working/outputs/ch_NNNN/ for Phase 5B.
         for src_name, dst_name in (
-            ("voice.wav", f"{chapter_id}_voice.wav"),
             ("timeline.json", f"{chapter_id}_timeline.json"),
             ("report.json", f"{chapter_id}_report.json"),
         ):
             p = ch_dir / src_name
             if p.is_file():
                 self._published_files[dst_name] = p
-        if voice_path and voice_path.is_file():
-            self._published_files["narrator_female.voice.gguf"] = voice_path
 
     def publish_status(self, event: str, session_state: str, **fields) -> None:
         self.status_doc["event"] = event
@@ -1231,8 +1275,10 @@ class TwoWayExchange:
 
         if self.status_ref and self.token:
             file_map = {"status.json": status_bytes}
-            # Include finished chapter artifacts alongside status snapshots
+            # Include lightweight chapter JSON artifacts (never .wav or .gguf) alongside status snapshots
             for fname, src in self._published_files.items():
+                if fname.endswith((".wav", ".gguf")):
+                    continue
                 if src.is_file():
                     file_map[fname] = src.read_bytes()
             try:
@@ -1430,12 +1476,14 @@ async def run_pipeline() -> None:
     BEATS_DIR.mkdir(parents=True, exist_ok=True)
     start_watchdog()
     gpu_count = 0 if DRY_SYNTH else setup_gpu_env()
-    storyboard = load_storyboard()
+    storyboards = load_storyboards()
+    storyboard = storyboards[0]
     catalog = load_catalog()
     exchange = TwoWayExchange(QUEUE_DATASET_REF, STATUS_DATASET_REF, TRANSPORT_DIR)
     log_step(
         "init",
         chapter_id=storyboard["chapter_id"],
+        initial_chapters=[s["chapter_id"] for s in storyboards],
         gpus=gpu_count,
         dry_synth=DRY_SYNTH,
         hold_idle_seconds=HOLD_IDLE_SECONDS,
@@ -1448,8 +1496,22 @@ async def run_pipeline() -> None:
 
     if DRY_SYNTH:
         asr, runner = None, None
+        attached_ggufs = sorted(glob.glob("/kaggle/input/**/Drama-35B-A3B-v3-*.gguf", recursive=True))
+        attached_voices = sorted(glob.glob("/kaggle/input/**/narrator_female.voice.gguf", recursive=True))
+        attached_outros = sorted(glob.glob("/kaggle/input/**/outro_signoff.wav", recursive=True))
+        REPORT["model_source"] = "attached_dataset" if attached_ggufs else "dry_synth"
+        REPORT["cache_hit"] = bool(attached_ggufs)
+        REPORT["voice_cache_hit"] = bool(attached_voices)
         voice_path = WORK_DIR / "narrator_female.voice.gguf"
-        voice_path.write_bytes(b"DRY_VOICE_GGUF")
+        if attached_voices:
+            shutil.copy2(attached_voices[0], voice_path)
+            log_step("voice_loaded", source=attached_voices[0], cache_hit=True, dry_synth=True)
+        else:
+            voice_path.write_bytes(b"DRY_VOICE_GGUF")
+        if attached_outros:
+            shutil.copy2(attached_outros[0], WORK_DIR / "outro_signoff.wav")
+            log_step("outro_wav_loaded", source=attached_outros[0], cache_hit=True, dry_synth=True)
+        log_step("drama3_ready", quant=DEFAULT_QUANT, model_source=REPORT["model_source"], cache_hit=REPORT["cache_hit"], voice_cache_hit=REPORT["voice_cache_hit"], dry_synth=True)
     else:
         try:
             import huggingface_hub  # noqa: F401
@@ -1461,16 +1523,20 @@ async def run_pipeline() -> None:
         await runner.start()
         REPORT["model_source"] = runner.model_source
         REPORT["cache_hit"] = runner.model_source == "attached_dataset"
-        log_step("drama3_ready", quant=DEFAULT_QUANT, model_source=runner.model_source, cache_hit=REPORT["cache_hit"], sample_rate=runner.sample_rate)
         voice_path = await ensure_female_voice(runner, asr, tmp_dir)
+        log_step("drama3_ready", quant=DEFAULT_QUANT, model_source=runner.model_source, cache_hit=REPORT["cache_hit"], voice_cache_hit=REPORT.get("voice_cache_hit", False), sample_rate=runner.sample_rate)
+
+    exchange.status_doc["cache_hit"] = REPORT.get("cache_hit", False)
+    exchange.status_doc["voice_cache_hit"] = REPORT.get("voice_cache_hit", False)
 
     await ensure_outro_signoff_wav(runner, voice_path, tmp_dir)
     rendered_chapters: set[str] = set()
-    await process_chapter(storyboard, catalog, runner, asr, voice_path, tmp_dir, exchange, mirror_root=True)
-    rendered_chapters.add(storyboard["chapter_id"])
+    for ch_idx, cur_sb in enumerate(storyboards):
+        await process_chapter(cur_sb, catalog, runner, asr, voice_path, tmp_dir, exchange, mirror_root=(ch_idx == 0))
+        rendered_chapters.add(cur_sb["chapter_id"])
 
     # Safe tunnel-free two-way dataset-polling hold loop
-    exit_reason = "single_chapter_done"
+    exit_reason = "batch_done" if len(storyboards) > 1 else "single_chapter_done"
     if HOLD_IDLE_SECONDS > 0 and (QUEUE_DATASET_REF or TRANSPORT_DIR):
         while True:
             remaining_watchdog = WATCHDOG_MINUTES * 60 - (time.time() - T0)
