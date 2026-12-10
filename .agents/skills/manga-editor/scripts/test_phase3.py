@@ -334,6 +334,98 @@ def test_gutter_coordinate_normalization_and_validation(tmp: Path) -> None:
         raise AssertionError("Expected ValueError when gutter_texts item lacks usable vertical coordinates")
 
 
+def test_global_horizontal_white_margin_autotrim(tmp: Path) -> None:
+    """Verify global horizontal white-margin auto-trim on letterboxed + white-void PDFs and full-bleed no-op."""
+    import numpy as np
+
+    # 1. Letterboxed PDF (~25% white side margins) + pure white-void page + speech bubble + edge banners
+    lb_pdf = tmp / "letterboxed_white_void.pdf"
+    doc = fitz.open()
+    # Page 1: top scanlation banner + story panel inside [100, 300]
+    p1 = doc.new_page(width=400, height=500)
+    p1.draw_rect(fitz.Rect(0, 0, 400, 110), color=None, fill=(0.08, 0.08, 0.08))
+    p1.draw_rect(fitz.Rect(100, 200, 300, 480), color=None, fill=(0.15, 0.35, 0.7))
+    # Page 2: standard letterboxed story panel [100, 300] (~25% white margin each side)
+    p2 = doc.new_page(width=400, height=500)
+    p2.draw_rect(fitz.Rect(100, 30, 300, 470), color=None, fill=(0.2, 0.6, 0.4))
+    # Page 3: pure white-void scene (must keep exact same global trimmed width!)
+    doc.new_page(width=400, height=500)
+    # Page 4: narrower interior scene [130, 270] (must NOT over-trim Page 2/5)
+    p4 = doc.new_page(width=400, height=500)
+    p4.draw_rect(fitz.Rect(130, 50, 270, 450), color=None, fill=(0.7, 0.3, 0.3))
+    # Page 5: story panel [100, 300] + speech bubble extending slightly left to x=90
+    p5 = doc.new_page(width=400, height=500)
+    p5.draw_rect(fitz.Rect(100, 40, 300, 460), color=None, fill=(0.25, 0.4, 0.75))
+    p5.draw_rect(fitz.Rect(90, 120, 120, 180), color=(0, 0, 0), fill=(0.95, 0.95, 0.95), width=2)
+    # Page 6: story panel [100, 300] + bottom recruitment banner
+    p6 = doc.new_page(width=400, height=500)
+    p6.draw_rect(fitz.Rect(100, 20, 300, 220), color=None, fill=(0.45, 0.3, 0.65))
+    p6.draw_rect(fitz.Rect(20, 340, 380, 490), color=None, fill=(0.1, 0.1, 0.1))
+    doc.save(lb_pdf)
+    doc.close()
+
+    lb_dir = tmp / "out_letterboxed"
+    res = _run_cli(
+        "extract_pdf.py",
+        ["--pdf", str(lb_pdf), "--out-dir", str(lb_dir), "--dpi", "144", "--thumb-width", "300"],
+    )
+    assert res.returncode == 0, f"extract_pdf failed on letterboxed PDF: {res.stderr}"
+    assert "Auto-trim: width 800px ->" in res.stdout, f"Expected auto-trim log in stdout, got:\n{res.stdout}"
+
+    lb_meta = json.loads((lb_dir / "pages_meta.json").read_text(encoding="utf-8"))
+    trim = lb_meta["horizontal_trim"]
+    assert trim["applied"] is True, f"Expected trim applied, got {trim}"
+    assert trim["original_width"] == 800
+    # At 144 DPI (2x), x=[90..300]pt -> [180..600]px (allow <=2px AA tolerance around vector stroke)
+    assert 178 <= trim["x_min"] <= 181, f"Speech bubble left edge clipped or missed: {trim}"
+    assert 599 <= trim["x_max"] <= 602, f"Unexpected x_max: {trim}"
+    expected_w = trim["trimmed_width"]
+    assert trim["excluded_banner_pages"] == [1, 6], f"Expected [1, 6] banners excluded, got {trim}"
+
+    # Verify all 6 pages (including Page 3 pure white void) have exact same trimmed width & zero white pillars
+    for p in lb_meta["pages"]:
+        assert p["width"] == expected_w, f"Page {p['page_number']} width mismatch: {p['width']} != {expected_w}"
+        with Image.open(lb_dir / p["image_path"]) as im:
+            assert im.width == expected_w, f"On-disk PNG width mismatch for page {p['page_number']}"
+            if p["page_number"] == 2:
+                arr = np.asarray(im.convert("L"))
+                # Page 2's panel starts ~20px inward from Page 5's speech bubble, with zero right white pillar
+                assert arr[:, 0:15].min() >= 245, "Page 2 should preserve space for Page 5's speech bubble"
+                assert arr[:, 20:25].min() < 245
+                assert arr[:, -1].min() < 245 or arr[:, -2].min() < 245
+            if p["page_number"] == 5:
+                arr = np.asarray(im.convert("L"))
+                # Speech bubble border at left edge & panel at right edge must survive with zero white pillars
+                assert arr[:, 0].min() < 245 or arr[:, 1].min() < 245
+                assert arr[:, -1].min() < 245 or arr[:, -2].min() < 245
+                assert arr[240:360, 0:4].min() < 100, "Speech bubble border on Page 5 was clipped!"
+
+    # 2. Normal full-bleed PDF (<=4% total margin) -> must remain 100% untouched
+    fb_pdf = tmp / "full_bleed.pdf"
+    doc = fitz.open()
+    for color in ((0.2, 0.4, 0.7), (0.6, 0.3, 0.3), (0.3, 0.6, 0.4)):
+        page = doc.new_page(width=400, height=500)
+        # 5pt margin each side = 10/400 = 2.5% total <= 4% guard -> must NOT crop
+        page.draw_rect(fitz.Rect(5, 10, 395, 490), color=None, fill=color)
+    doc.save(fb_pdf)
+    doc.close()
+
+    fb_dir = tmp / "out_fullbleed"
+    res = _run_cli(
+        "extract_pdf.py",
+        ["--pdf", str(fb_pdf), "--out-dir", str(fb_dir), "--dpi", "144"],
+    )
+    assert res.returncode == 0, f"extract_pdf failed on full-bleed PDF: {res.stderr}"
+    assert "Auto-trim: skipped" in res.stdout, f"Expected skip log in stdout, got:\n{res.stdout}"
+
+    fb_meta = json.loads((fb_dir / "pages_meta.json").read_text(encoding="utf-8"))
+    assert fb_meta["horizontal_trim"]["applied"] is False
+    for p in fb_meta["pages"]:
+        assert p["width"] == 800, f"Full-bleed page {p['page_number']} was cropped to {p['width']}"
+        with Image.open(fb_dir / p["image_path"]) as im:
+            assert im.width == 800
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="test_phase3.py",
@@ -348,11 +440,12 @@ def main() -> int:
         test_manga_reading_order(tmp)
         test_blank_chunk_filter_and_keep_full_chunks(tmp)
         test_gutter_coordinate_normalization_and_validation(tmp)
+        test_global_horizontal_white_margin_autotrim(tmp)
 
     print(
-        "ALL PHASE 3 TESTS PASSED: --help, seam overlap union, gutter-text dedup/attach, "
-        "y/bbox gutter normalization, 4x4 contact sheets, blank-chunk filter + zero-temp-PNG, "
-        "curation text preservation, and manga RTL."
+        "ALL PHASE 3 TESTS PASSED: --help, global horizontal white-margin auto-trim, "
+        "seam overlap union, gutter-text dedup/attach, y/bbox gutter normalization, "
+        "4x4 contact sheets, blank-chunk filter + zero-temp-PNG, curation text preservation, and manga RTL."
     )
     return 0
 
