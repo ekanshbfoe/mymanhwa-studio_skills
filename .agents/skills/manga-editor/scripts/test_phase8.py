@@ -739,6 +739,64 @@ def _test_fixes_2_to_7(tmp: Path) -> None:
     assert assemble_episode.normalize_chapter_title("Prologue - Three Ways") == "Prologue - Three Ways"
 
 
+def _test_visual_pacing_v3(tmp: Path) -> None:
+    """Verify cleaned upright full-height framing, soft drop shadow, >5.5s anti-stretch, zero shake, whip-slide, and <=0.12s SFX clamp."""
+    # 1. SFX pre-roll clamp
+    riser_cat = {"lead_s": 1.82}
+    whoosh_cat = {"lead_s": 0.72}
+    slash_cat = {"lead_s": 0.0}
+    assert phase5b_render_cpu._effective_sfx_trigger_ms(
+        {"trigger_ms": 3180}, riser_cat, beat_start_ms=5000
+    ) == 4880, "08_riser should clamp to <=120ms pre-roll before beat cut"
+    assert phase5b_render_cpu._effective_sfx_trigger_ms(
+        {"trigger_ms": 9280}, whoosh_cat, beat_start_ms=10000
+    ) == 9880, "01_whoosh should clamp to <=120ms pre-roll before beat cut"
+    assert phase5b_render_cpu._effective_sfx_trigger_ms(
+        {"trigger_ms": 0}, riser_cat, beat_start_ms=1200
+    ) == 1080, "Early-beat clamped trigger_ms=0 should re-anchor 120ms before beat_start_ms"
+    assert phase5b_render_cpu._effective_sfx_trigger_ms(
+        {"trigger_ms": 5400}, slash_cat, beat_start_ms=5000
+    ) == 5400
+
+    # 2. Full-height upright 0-deg framing even on tall panels + soft drop shadow
+    panels_by_id = {
+        "p_tall": {"width": 520, "height": 1200, "image_path": "panels/p_tall.png"},
+        "p_wide": {"width": 1100, "height": 820, "image_path": "panels/p_wide.png"},
+    }
+    v3_dir = tmp / "v3_dry"
+    (v3_dir / "panels").mkdir(parents=True, exist_ok=True)
+    tall_im = Image.new("RGB", (520, 1200), (220, 230, 245))
+    ImageDraw.Draw(tall_im).rectangle((40, 40, 480, 320), fill=(210, 60, 70))
+    tall_im.save(v3_dir / "panels" / "p_tall.png")
+
+    wide_im = Image.new("RGB", (1100, 820), (235, 240, 245))
+    ImageDraw.Draw(wide_im).ellipse((350, 180, 750, 580), fill=(230, 130, 50))
+    wide_im.save(v3_dir / "panels" / "p_wide.png")
+
+    beat_tall = {"beat_id": "b_0001", "panel_ids": ["p_tall"], "emotion": "shock", "preset": {"name": "hold", "params": {}}}
+    bd_tall, sp_tall = phase5b_render_cpu._prepare_beat_assets(beat_tall, panels_by_id, v3_dir)
+    assert sp_tall[0]["tall_strip"] is False, "Tall panel must stay full-height upright without vertical cropping/scrolling"
+    assert sp_tall[0]["draw_h"] == phase5b_render_cpu.CANVAS_H and bd_tall.size == (phase5b_render_cpu.CANVAS_W, phase5b_render_cpu.CANVAS_H)
+
+    # 3. >5.5s gentle anti-stretch upright motion (subtle scale + tiny centered breath without aggressive cropping)
+    dx_q1, dy_q1, sc_q1, _, _ = phase5b_render_cpu._compute_panel_pose(sp_tall[0], 1.5, 7.0, {"name": "hold"})
+    dx_q3, dy_q3, sc_q3, _, _ = phase5b_render_cpu._compute_panel_pose(sp_tall[0], 5.6, 7.0, {"name": "hold"})
+    assert abs(dx_q1) < 1e-6 and abs(dy_q1) < 1e-6 and sc_q1 > 1.0
+    assert abs(dx_q3) > 1.0 and abs(dx_q3) <= 18.0 and abs(dy_q3) < 1e-6 and sc_q3 >= sc_q1
+
+    # 4. Zero camera shake / micro-shake on shock/shake/kinetic_jitter presets
+    for pname in ("shake", "kinetic_jitter", "action_tilt"):
+        dx_s, dy_s, sc_s, _, _ = phase5b_render_cpu._compute_panel_pose(sp_tall[0], 0.12, 3.0, {"name": pname})
+        assert abs(dx_s) < 1e-6 and abs(dy_s) < 1e-6 and sc_s >= 1.0, f"Unexpected shake displacement on {pname}: {(dx_s, dy_s)}"
+
+    # 5. Whip-pan directional blur in slide transitions only
+    img_a = Image.new("RGB", (phase5b_render_cpu.CANVAS_W, phase5b_render_cpu.CANVAS_H), (10, 10, 16))
+    img_b = Image.new("RGB", (phase5b_render_cpu.CANVAS_W, phase5b_render_cpu.CANVAS_H), (10, 10, 16))
+    ImageDraw.Draw(img_b).rectangle((400, 200, 420, 880), fill=(250, 250, 250))
+    slid_mid = phase5b_render_cpu._blend_transition(img_a, img_b, "slide", 0.5)
+    assert np.asarray(slid_mid).max() < 250, "Mid-slide whip-pan should horizontally blur crisp high-contrast edge"
+
+
 def main() -> int:
     _test_watermark_placement()
     _test_romcom_genre_adaptation()
@@ -749,6 +807,7 @@ def main() -> int:
         _test_episodes_and_mega_compilation(tmp)
         _test_problem1_batching_auth_and_option_a(tmp)
         _test_fixes_2_to_7(tmp)
+        _test_visual_pacing_v3(tmp)
     print(
         "ALL PHASE 8 TESTS PASSED: top-right watermark, Ep1/Ep2/Mega single color-matched outro, CH 1-6 badge, "
         "timestamps, duplicate Chapter prefix strip, batching, auth dataset, Option A status, calibration leak guards, "

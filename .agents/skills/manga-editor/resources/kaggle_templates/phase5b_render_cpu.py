@@ -47,6 +47,8 @@ MAX_UPSCALE = 2.0
 HOLD_PUSH_PER_S = 0.03
 MULTI_GUTTER_X = int(round(CANVAS_W * 0.025))
 MULTI_GUTTER_Y = int(round(CANVAS_H * 0.025))
+MAX_SFX_PREROLL_S = 0.12
+LONG_PANEL_THRESHOLD_S = 5.5
 
 TARGET_LUFS = float(os.environ.get("MANGA_TARGET_LUFS", "-15.0"))
 TARGET_TP = float(os.environ.get("MANGA_TARGET_TP", "-1.0"))
@@ -286,6 +288,29 @@ def _build_bgm_bed(ffmpeg: str, merged: list[dict], total_s: float, tmp_dir: Pat
     return bgm_raw
 
 
+def _effective_sfx_trigger_ms(
+    trig: dict,
+    cat_entry: dict,
+    beat_start_ms: int | None = None,
+    max_preroll_s: float = MAX_SFX_PREROLL_S,
+) -> int:
+    """Clamp SFX lead_s pre-roll to <= 0.12s so SFX hit cleanly on visual cuts/beats."""
+    orig_ms = max(0, int(trig.get("trigger_ms", 0)))
+    lead_s = max(0.0, float(cat_entry.get("lead_s", trig.get("lead_s", 0.0))))
+    max_pre_ms = max(0, int(round(max_preroll_s * 1000.0)))
+    if lead_s <= max_preroll_s:
+        if beat_start_ms is not None and orig_ms < beat_start_ms:
+            return max(orig_ms, max(0, int(beat_start_ms) - max_pre_ms))
+        return orig_ms
+    if orig_ms == 0 and beat_start_ms is not None:
+        return max(0, int(beat_start_ms) - max_pre_ms)
+    shift_ms = int(round((lead_s - max_preroll_s) * 1000.0))
+    adjusted = orig_ms + shift_ms
+    if beat_start_ms is not None and adjusted < beat_start_ms:
+        adjusted = max(adjusted, max(0, int(beat_start_ms) - max_pre_ms))
+    return max(0, adjusted)
+
+
 def _build_sfx_bus(
     ffmpeg: str,
     triggers: list[dict],
@@ -318,7 +343,7 @@ def _build_sfx_bus(
             inputs.extend(["-i", str(path)])
             cat_entry = catalog_by_path.get(trig["file_path"], {})
             gain_db = float(trig.get("gain_db", cat_entry.get("gain_db", 0.0)))
-            delay_ms = max(0, int(trig["trigger_ms"]))
+            delay_ms = _effective_sfx_trigger_ms(trig, cat_entry, trig.get("_beat_start_ms"))
             chain = [
                 f"aresample={AUDIO_RATE}",
                 "aformat=sample_fmts=fltp:channel_layouts=stereo",
@@ -388,7 +413,11 @@ def mix_audio(
     bgm_raw = _build_bgm_bed(ffmpeg, merged_bgm, total_s, tmp_dir)
 
     cat_by_path = {e["path"]: e for e in catalog.get("sfx", [])}
-    all_triggers = [trig for b in timeline.get("beats", []) for trig in b.get("sfx_triggers", [])]
+    all_triggers = [
+        {**trig, "_beat_start_ms": int(b.get("start_ms", 0))}
+        for b in timeline.get("beats", [])
+        for trig in b.get("sfx_triggers", [])
+    ]
     sfx_bus = _build_sfx_bus(ffmpeg, all_triggers, cat_by_path, job_dir, total_s, tmp_dir)
 
     # Combine voice + EQ-pocket sidechain-ducked BGM + SFX into prenorm mix
@@ -491,10 +520,15 @@ def _ease_out_cubic(t: float) -> float:
     return 1.0 - (1.0 - t) ** 3
 
 
-def _make_blurred_backdrop(panel_rgb: Image.Image) -> Image.Image:
-    """120% cover backdrop blurred proportionally at 480px width with 0.52 brightness & 1.12 saturation."""
-    bw = 480
-    bh = int(round(bw * CANVAS_H / CANVAS_W))
+_VIGNETTE_CACHE: dict[tuple[int, int], np.ndarray] = {(CANVAS_W, CANVAS_H): _VIGNETTE_MASK}
+
+
+def _make_blurred_backdrop(panel_rgb: Image.Image, overscan_pad: int = 0) -> Image.Image:
+    """120% cover backdrop blurred proportionally with 0.52 brightness, 1.12 saturation, and optional drift padding."""
+    out_w = CANVAS_W + 2 * overscan_pad
+    out_h = CANVAS_H + 2 * overscan_pad
+    bw = int(round(480 * out_w / CANVAS_W))
+    bh = int(round(bw * out_h / out_w))
     cov_w = int(round(bw * 1.20))
     cov_h = int(round(bh * 1.20))
     pw, ph = panel_rgb.size
@@ -507,8 +541,12 @@ def _make_blurred_backdrop(panel_rgb: Image.Image) -> Image.Image:
     small = small.filter(ImageFilter.GaussianBlur(radius=11.0))
     small = ImageEnhance.Brightness(small).enhance(0.52)
     small = ImageEnhance.Color(small).enhance(1.12)
-    up = small.resize((CANVAS_W, CANVAS_H), Image.Resampling.BILINEAR)
-    arr = (np.asarray(up, dtype=np.float32) * _VIGNETTE_MASK).clip(0, 255).astype(np.uint8)
+    up = small.resize((out_w, out_h), Image.Resampling.BILINEAR)
+    vig = _VIGNETTE_CACHE.get((out_w, out_h))
+    if vig is None:
+        vig = _build_radial_vignette(out_w, out_h)
+        _VIGNETTE_CACHE[(out_w, out_h)] = vig
+    arr = (np.asarray(up, dtype=np.float32) * vig).clip(0, 255).astype(np.uint8)
     base = np.array(BG_HEX, dtype=np.uint8)[None, None, :]
     arr = ((arr.astype(np.uint16) * 242 + base.astype(np.uint16) * 13) // 255).astype(np.uint8)
     return Image.fromarray(arr, mode="RGB")
@@ -562,13 +600,13 @@ def _trim_white_gutter_overhang(img: Image.Image) -> Image.Image:
     return img
 
 
-def _panel_with_shadow(img: Image.Image, target_w: int, target_h: int, pad: int = 24, radius: int = 12) -> Image.Image:
-    """Resize raw panel cleanly (with soft dark drop shadow baked onto padded RGBA sprite)."""
+def _panel_with_shadow(img: Image.Image, target_w: int, target_h: int, pad: int = 28, radius: int = 12) -> Image.Image:
+    """Resize raw panel cleanly with an enhanced soft dark drop shadow baked onto padded RGBA sprite."""
     fg = img.resize((target_w, target_h), Image.Resampling.LANCZOS).convert("RGBA")
     sprite = Image.new("RGBA", (target_w + 2 * pad, target_h + 2 * pad), (0, 0, 0, 0))
     shadow = Image.new("RGBA", (target_w + 2 * pad, target_h + 2 * pad), (0, 0, 0, 0))
     draw = ImageDraw.Draw(shadow)
-    draw.rectangle([pad + 4, pad + 8, pad + target_w + 4, pad + target_h + 8], fill=(0, 0, 0, 185))
+    draw.rectangle([pad - 4, pad + 6, pad + target_w + 4, pad + target_h + 14], fill=(0, 0, 0, 195))
     shadow = shadow.filter(ImageFilter.GaussianBlur(radius=radius))
     sprite.paste(shadow, (0, 0))
     sprite.paste(fg, (pad, pad))
@@ -681,6 +719,75 @@ def _apply_continuous_ambient(frame_rgb: Image.Image, ambient: str, global_t: fl
     return Image.alpha_composite(frame_rgb.convert("RGBA"), layer).convert("RGB")
 
 
+def _compute_panel_pose(
+    sp: dict,
+    t_s: float,
+    dur_s: float,
+    preset: dict,
+    is_multi_sub: bool = False,
+) -> tuple[float, float, float, float, tuple[float, float]]:
+    """Return upright (dx, dy, scale, opacity, focus) per beat preset with >5.5s gentle anti-stretch and zero shake."""
+    t_norm = min(1.0, max(0.0, t_s / max(0.05, dur_s)))
+    eased = _ease_in_out_cubic(t_norm)
+    pname = str(preset.get("name", "zoom"))
+    params = preset.get("params") or {}
+    max_sc = float(sp["max_scale"])
+    dx, dy = 0.0, 0.0
+    scale = 1.0
+    opacity = 1.0
+    focus = tuple(params.get("focus") or (0.5, 0.5))
+
+    if is_multi_sub or pname == "hold":
+        if dur_s > LONG_PANEL_THRESHOLD_S:
+            p1 = _ease_in_out_cubic(min(1.0, t_norm * 2.0))
+            p2 = _ease_in_out_cubic(max(0.0, (t_norm - 0.5) * 2.0))
+            scale = min(max_sc, 1.0 + min(0.075, max(0.0, max_sc - 1.0)) * p1)
+            dx = math.sin(p2 * math.pi) * min(18.0, sp["draw_w"] * 0.015)
+        else:
+            scale = min(max_sc, 1.0 + min(0.08, HOLD_PUSH_PER_S * min(dur_s, 5.5)) * eased)
+    elif pname == "zoom":
+        f0 = min(max_sc, float(params.get("from", 1.0)))
+        f1 = min(max_sc, float(params.get("to", 1.09)))
+        if dur_s > LONG_PANEL_THRESHOLD_S:
+            p1 = _ease_in_out_cubic(min(1.0, t_norm * 2.0))
+            p2 = _ease_in_out_cubic(max(0.0, (t_norm - 0.5) * 2.0))
+            scale = f0 + (f1 - f0) * p1
+            dx = math.sin(p2 * math.pi) * min(18.0, sp["draw_w"] * 0.015)
+        else:
+            scale = f0 + (f1 - f0) * eased
+    elif pname in ("pan", "panoramic_fade"):
+        direction = params.get("direction", "right")
+        dist = min(0.18, float(params.get("distance", 0.08)))
+        scale = min(max_sc, 1.0 + dist * 0.55)
+        shift_x = sp["draw_w"] * dist * (eased - 0.5)
+        shift_y = sp["draw_h"] * dist * (eased - 0.5)
+        if direction == "left":
+            dx = shift_x
+        elif direction == "right":
+            dx = -shift_x
+        elif direction == "up":
+            dy = shift_y
+        else:
+            dy = -shift_y
+        if pname == "panoramic_fade":
+            fade_frac = max(0.05, min(0.25, float(params.get("fade", 0.18))))
+            opacity = min(1.0, t_norm / fade_frac) * min(1.0, (1.0 - t_norm) / fade_frac)
+    elif pname in ("shake", "action_tilt", "kinetic_jitter"):
+        # Clean upright 0-deg emphasis push without any camera shake or jitter
+        scale = min(max_sc, 1.0 + 0.05 * _ease_out_cubic(min(1.0, t_s / 0.28)))
+        if dur_s > LONG_PANEL_THRESHOLD_S:
+            p2 = _ease_in_out_cubic(max(0.0, (t_norm - 0.5) * 2.0))
+            dx = math.sin(p2 * math.pi) * min(14.0, sp["draw_w"] * 0.012)
+    elif pname == "hud_popup":
+        scale = min(max_sc, 1.0 + 0.05 * eased)
+
+    max_dx = CANVAS_W * OVERSCAN + max(0.0, (sp["draw_w"] * scale - CANVAS_W) * 0.45)
+    max_dy = CANVAS_H * OVERSCAN + max(0.0, (sp["draw_h"] * scale - CANVAS_H) * 0.45)
+    dx = max(-max_dx, min(max_dx, dx))
+    dy = max(-max_dy, min(max_dy, dy))
+    return dx, dy, scale, opacity, focus
+
+
 def _render_single_beat_frame(
     backdrop: Image.Image,
     sprites: list[dict],
@@ -690,91 +797,36 @@ def _render_single_beat_frame(
     ambient: str,
     global_t: float,
 ) -> Image.Image:
-    """Render one clean upright (0-deg) 1920x1080 RGB frame matching -WvA5a9AtP8 style."""
+    """Render one clean upright (0-deg) full-height 1920x1080 RGB frame with soft drop shadow."""
     t_norm = min(1.0, max(0.0, t_s / max(0.05, dur_s)))
     pname = preset["name"]
     params = preset.get("params") or {}
 
-    # Multi-panel beats sequence cleanly as upright full-height single panels (no tilted/slider collages)
     if len(sprites) >= 2:
         idx = min(len(sprites) - 1, int(t_norm * len(sprites)))
         sp = sprites[idx]
-        sub_dur = dur_s / len(sprites)
+        sub_dur = max(0.05, dur_s / len(sprites))
         sub_t = max(0.0, t_s - idx * sub_dur)
-        canvas = sp["backdrop"].convert("RGBA")
-        scale = min(sp["max_scale"], 1.0 + HOLD_PUSH_PER_S * sub_t)
-        _paste_transformed_sprite(canvas, sp["sprite"], sp["cx"], sp["cy"], scale=scale, angle_deg=0.0)
+        bd = sp.get("backdrop", backdrop)
+        canvas = bd.convert("RGBA") if bd.size == (CANVAS_W, CANVAS_H) else bd.resize(
+            (CANVAS_W, CANVAS_H), Image.Resampling.BILINEAR
+        ).convert("RGBA")
+        dx, dy, scale, opacity, focus = _compute_panel_pose(sp, sub_t, sub_dur, preset, is_multi_sub=True)
+        _paste_transformed_sprite(
+            canvas, sp["sprite"], sp["cx"] + dx, sp["cy"] + dy,
+            scale=scale, angle_deg=0.0, opacity=opacity, src_focus=focus,
+        )
         return _apply_continuous_ambient(canvas.convert("RGB"), ambient, global_t)
 
-    canvas = backdrop.convert("RGBA")
     sp = sprites[0]
-    cx, cy = sp["cx"], sp["cy"]
-    max_sc = sp["max_scale"]
-    scale = 1.0
-    opacity = 1.0
-    focus = (0.5, 0.5)
-    dx, dy = 0.0, 0.0
-
-    if pname == "hold":
-        scale = min(max_sc, 1.0 + HOLD_PUSH_PER_S * t_s)
-    elif pname == "zoom":
-        f0 = min(max_sc, float(params.get("from", 1.0)))
-        f1 = min(max_sc, float(params.get("to", 1.10)))
-        focus = tuple(params.get("focus") or (0.5, 0.5))
-        scale = f0 + (f1 - f0) * _ease_in_out_cubic(t_norm)
-    elif pname in ("pan", "panoramic_fade"):
-        direction = params.get("direction", "right")
-        dist = min(0.25, float(params.get("distance", 0.08)))
-        eased = _ease_in_out_cubic(t_norm) - 0.5
-        if sp.get("tall_strip") and direction in ("up", "down"):
-            span_y = max(40.0, sp["sprite"].height - CANVAS_H)
-            shift = (0.5 - _ease_in_out_cubic(t_norm)) * span_y
-            dy = shift if direction == "down" else -shift
-        else:
-            scale = min(max_sc, 1.0 + dist * 0.55)
-            shift_x = sp["draw_w"] * dist * eased
-            shift_y = sp["draw_h"] * dist * eased
-            if direction == "left":
-                dx = shift_x
-            elif direction == "right":
-                dx = -shift_x
-            elif direction == "up":
-                dy = shift_y
-            else:
-                dy = -shift_y
-        if pname == "panoramic_fade":
-            fade_frac = max(0.05, min(0.25, float(params.get("fade", 0.18))))
-            opacity = min(1.0, t_norm / fade_frac) * min(1.0, (1.0 - t_norm) / fade_frac)
-    elif pname == "shake":
-        inten = min(6.0, float(params.get("intensity", 6.0)))
-        freq = min(10.0, float(params.get("frequency", 10.0)))
-        w = 2.0 * math.pi * freq * t_s
-        dx = inten * math.sin(w * 1.03)
-        dy = inten * math.cos(w * 0.87)
-        scale = min(max_sc, 1.02)
-    elif pname == "action_tilt":
-        # Strictly upright 0-deg punch (no diagonal rotation)
-        punch = min(1.06, max(1.0, float(params.get("punch", 1.06))))
-        snap = _ease_out_cubic(min(1.0, t_s / 0.22))
-        scale = min(max_sc, punch - (punch - 1.01) * snap)
-    elif pname == "kinetic_jitter":
-        inten = min(7.0, float(params.get("intensity", 7.0)))
-        decay = min(0.30, max(0.05, float(params.get("decay", 0.25))))
-        env = inten * math.exp(-t_s / max(0.08, decay * dur_s))
-        dx = env * math.sin(2.0 * math.pi * 16.0 * t_s)
-        dy = env * math.cos(2.0 * math.pi * 14.0 * t_s + 0.7)
-        scale = min(max_sc, 1.05 - 0.04 * _ease_out_cubic(min(1.0, t_s / 0.22)))
-    elif pname == "hud_popup":
-        scale = min(max_sc, 1.0 + 0.05 * t_norm)
-
-    max_dx = CANVAS_W * OVERSCAN + max(0.0, (sp["draw_w"] * scale - CANVAS_W) * 0.45)
-    if not sp.get("tall_strip"):
-        max_dy = CANVAS_H * OVERSCAN + max(0.0, (sp["draw_h"] * scale - CANVAS_H) * 0.45)
-        dy = max(-max_dy, min(max_dy, dy))
-    dx = max(-max_dx, min(max_dx, dx))
-
+    bd = sp.get("backdrop", backdrop)
+    canvas = bd.convert("RGBA") if bd.size == (CANVAS_W, CANVAS_H) else bd.resize(
+        (CANVAS_W, CANVAS_H), Image.Resampling.BILINEAR
+    ).convert("RGBA")
+    dx, dy, scale, opacity, focus = _compute_panel_pose(sp, t_s, dur_s, preset, is_multi_sub=False)
     _paste_transformed_sprite(
-        canvas, sp["sprite"], cx + dx, cy + dy, scale=scale, angle_deg=0.0, opacity=opacity, src_focus=focus
+        canvas, sp["sprite"], sp["cx"] + dx, sp["cy"] + dy,
+        scale=scale, angle_deg=0.0, opacity=opacity, src_focus=focus,
     )
     if pname == "hud_popup":
         _draw_hud_popup(
@@ -788,68 +840,62 @@ def _render_single_beat_frame(
     return _apply_continuous_ambient(canvas.convert("RGB"), ambient, global_t)
 
 
-def _prepare_beat_assets(beat: dict, panels_by_id: dict[str, dict], job_dir: Path) -> tuple[Image.Image, list[dict]]:
-    """Precompute blurred backdrop + upright trimmed full-height panel sprites once per beat."""
+def _prepare_beat_assets(
+    beat: dict,
+    panels_by_id: dict[str, dict],
+    job_dir: Path,
+) -> tuple[Image.Image, list[dict]]:
+    """Precompute blurred backdrops + full-height upright padded shadow sprites once per beat."""
     pids = beat["panel_ids"]
     raw_imgs = [
         _trim_white_gutter_overhang(Image.open(job_dir / panels_by_id[pid]["image_path"]).convert("RGB"))
         for pid in pids
     ]
-    pname = beat["preset"]["name"]
-    params = beat["preset"].get("params") or {}
-    backdrop = _make_blurred_backdrop(raw_imgs[0])
     sprites: list[dict] = []
 
-    if len(raw_imgs) >= 2:
-        for im in raw_imgs:
-            dw, dh = _fit_contain_size(im.width, im.height, CANVAS_W, CANVAS_H)
-            max_sc = min(MAX_UPSCALE, max(1.0, (im.width * MAX_UPSCALE) / max(1, dw)))
-            sprites.append({
-                "sprite": _panel_with_shadow(im, dw, dh, pad=16, radius=10),
-                "backdrop": _make_blurred_backdrop(im),
-                "cx": CANVAS_W / 2,
-                "cy": CANVAS_H / 2,
-                "draw_w": dw,
-                "draw_h": dh,
-                "max_scale": max_sc,
-                "tall_strip": False,
-            })
-        return backdrop, sprites
-
-    im = raw_imgs[0]
-    direction = params.get("direction", "right")
-    tall_strip = (im.height / max(1, im.width)) > 1.75 and pname in ("pan", "panoramic_fade") and direction in ("up", "down")
-    if tall_strip:
-        target_w = min(CANVAS_W, int(round(im.width * MAX_UPSCALE)), 1120)
-        target_h = max(2, int(round(im.height * (target_w / im.width))))
-        dw, dh = target_w, target_h
-    else:
+    for im in raw_imgs:
         dw, dh = _fit_contain_size(im.width, im.height, CANVAS_W, CANVAS_H)
-    max_sc = min(MAX_UPSCALE, max(1.0, (im.width * MAX_UPSCALE) / max(1, dw)))
-    sprites.append({
-        "sprite": _panel_with_shadow(im, dw, dh, pad=16, radius=10),
-        "backdrop": backdrop,
-        "cx": CANVAS_W / 2,
-        "cy": CANVAS_H / 2,
-        "draw_w": dw,
-        "draw_h": dh,
-        "max_scale": max_sc,
-        "tall_strip": tall_strip,
-    })
-    return backdrop, sprites
+        max_sc = min(MAX_UPSCALE, max(1.0, (im.width * MAX_UPSCALE) / max(1, dw)))
+        sprites.append({
+            "sprite": _panel_with_shadow(im, dw, dh, pad=28, radius=12),
+            "backdrop": _make_blurred_backdrop(im),
+            "cx": CANVAS_W / 2,
+            "cy": CANVAS_H / 2,
+            "draw_w": dw,
+            "draw_h": dh,
+            "max_scale": max_sc,
+            "tall_strip": False,
+        })
+    return sprites[0]["backdrop"], sprites
+
+
+def _horizontal_motion_blur(img: Image.Image, strength: float) -> Image.Image:
+    """Fast O(W*H) 1D horizontal box blur for smooth whip-pan slide transitions."""
+    radius = int(round(strength * 16))
+    if radius < 1:
+        return img
+    arr = np.asarray(img, dtype=np.float32)
+    k = 2 * radius + 1
+    padded = np.pad(arr, ((0, 0), (radius, radius), (0, 0)), mode="edge")
+    csum = np.cumsum(padded, axis=1, dtype=np.float32)
+    zero_col = np.zeros((arr.shape[0], 1, arr.shape[2]), dtype=np.float32)
+    csum = np.concatenate([zero_col, csum], axis=1)
+    blurred = (csum[:, k:, :] - csum[:, :-k, :]) / float(k)
+    return Image.fromarray(blurred.clip(0, 255).astype(np.uint8), mode="RGB")
 
 
 def _blend_transition(prev_img: Image.Image, cur_img: Image.Image, trans_name: str, alpha: float) -> Image.Image:
-    """Apply smooth cut/fade/slide/wipe blend between prev_img and cur_img."""
+    """Apply smooth cut/fade/whip-slide/wipe blend between prev_img and cur_img."""
     alpha = max(0.0, min(1.0, alpha))
     if trans_name == "fade":
-        return Image.blend(prev_img, cur_img, alpha)
+        return Image.blend(prev_img, cur_img, _ease_in_out_cubic(alpha))
     if trans_name == "slide":
-        eased = _ease_out_cubic(alpha)
+        eased = _ease_in_out_cubic(alpha)
         dx = int(round((1.0 - eased) * CANVAS_W))
         out = prev_img.copy()
         out.paste(cur_img, (dx, 0))
-        return out
+        whip_strength = math.sin(math.pi * alpha)
+        return _horizontal_motion_blur(out, whip_strength)
     if trans_name == "wipe":
         eased = _ease_out_cubic(alpha)
         cut_x = max(1, min(CANVAS_W, int(round(eased * CANVAS_W))))
