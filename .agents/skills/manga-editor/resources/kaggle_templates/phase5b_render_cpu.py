@@ -885,6 +885,49 @@ def _render_panel_locked_dead_center(
     canvas.alpha_composite(warped, (box_x, box_y))
 
 
+def _resolve_panel_weights(raw_weights: Any, count: int) -> list[float]:
+    """Return normalized positive weights summing to 1.0, or equal weights if omitted/invalid."""
+    if count <= 0:
+        return []
+    if isinstance(raw_weights, (list, tuple)) and len(raw_weights) == count:
+        parsed: list[float] = []
+        valid = True
+        for val in raw_weights:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                valid = False
+                break
+            fval = float(val)
+            if not math.isfinite(fval) or fval <= 0.0:
+                valid = False
+                break
+            parsed.append(fval)
+        if valid:
+            total = sum(parsed)
+            if total > 0.0:
+                return [w / total for w in parsed]
+    return [1.0 / count] * count
+
+
+def _pick_weighted_sprite(
+    sprites: list[dict],
+    t_s: float,
+    dur_s: float,
+    panel_weights: list[float] | None = None,
+) -> tuple[int, dict, float, float]:
+    """Pick `(idx, sprite, sub_t, sub_dur)` along cumulative normalized `panel_weights`."""
+    total_dur = max(0.05, dur_s)
+    weights = _resolve_panel_weights(panel_weights, len(sprites))
+    t_clamped = min(max(0.0, t_s), total_dur)
+    elapsed = 0.0
+    for idx, w in enumerate(weights):
+        slot_dur = max(0.05, w * total_dur)
+        slot_end = total_dur if idx == len(weights) - 1 else elapsed + slot_dur
+        if t_clamped < slot_end or idx == len(weights) - 1:
+            return idx, sprites[idx], max(0.0, t_clamped - elapsed), slot_dur
+        elapsed = slot_end
+    return len(sprites) - 1, sprites[-1], 0.0, max(0.05, weights[-1] * total_dur)
+
+
 def _render_single_beat_frame(
     backdrop: Image.Image,
     sprites: list[dict],
@@ -893,6 +936,7 @@ def _render_single_beat_frame(
     dur_s: float,
     ambient: str,
     global_t: float,
+    panel_weights: list[float] | None = None,
 ) -> Image.Image:
     """Render one clean upright (0-deg) dead-center locked 1920x1080 RGB frame with soft drop shadow."""
     t_norm = min(1.0, max(0.0, t_s / max(0.05, dur_s)))
@@ -900,10 +944,7 @@ def _render_single_beat_frame(
     params = preset.get("params") or {}
 
     if len(sprites) >= 2:
-        idx = min(len(sprites) - 1, int(t_norm * len(sprites)))
-        sp = sprites[idx]
-        sub_dur = max(0.05, dur_s / len(sprites))
-        sub_t = max(0.0, t_s - idx * sub_dur)
+        _, sp, sub_t, sub_dur = _pick_weighted_sprite(sprites, t_s, dur_s, panel_weights)
         bd = sp.get("backdrop", backdrop)
         canvas = bd.convert("RGBA") if bd.size == (CANVAS_W, CANVAS_H) else bd.resize(
             (CANVAS_W, CANVAS_H), Image.Resampling.BILINEAR
@@ -1109,7 +1150,10 @@ def _render_beat_range_worker(task: tuple[int, int, str]) -> str:
         f1_p = round(tb_prev["end_ms"] * FPS / 1000.0)
         dur_p = max(0.05, (f1_p - f0_p) / FPS)
         bd_p, sp_p = _prepare_beat_assets(b_prev, panels_by_id, job_dir)
-        prev_tail_img = _render_single_beat_frame(bd_p, sp_p, b_prev["preset"], dur_p, dur_p, ambient, f1_p / FPS)
+        prev_tail_img = _render_single_beat_frame(
+            bd_p, sp_p, b_prev["preset"], dur_p, dur_p, ambient, f1_p / FPS,
+            panel_weights=b_prev.get("panel_weights"),
+        )
 
     for b_idx in range(start_idx, end_idx):
         beat = storyboard["beats"][b_idx]
@@ -1130,7 +1174,10 @@ def _render_beat_range_worker(task: tuple[int, int, str]) -> str:
         for f_local in range(n_frames):
             t_local = f_local / FPS
             global_t = (f_start + f_local) / FPS
-            cur_img = _render_single_beat_frame(bd, sp, beat["preset"], t_local, dur_s, ambient, global_t)
+            cur_img = _render_single_beat_frame(
+                bd, sp, beat["preset"], t_local, dur_s, ambient, global_t,
+                panel_weights=beat.get("panel_weights"),
+            )
             if f_local < trans_frames and prev_tail_img is not None:
                 out_img = _blend_transition(prev_tail_img, cur_img, trans_name, (f_local + 1) / trans_frames)
             else:
