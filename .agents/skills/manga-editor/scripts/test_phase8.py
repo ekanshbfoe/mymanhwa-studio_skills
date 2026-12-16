@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
@@ -942,6 +943,72 @@ def _test_panel_weights_render_and_gpu_gate(tmp: Path) -> None:
     assert rc_reblocked != 0, "Kaggle GPU packaging MUST re-block after storyboard.json changes post-approval"
 
 
+def _test_cat3_asr_wav_and_fade_fixes(tmp: Path) -> None:
+    """Verify calibrated ASR thresholds, double-speech guard, onset pad/18ms crossfade, and WAV byte integrity."""
+    assert abs(phase5a_voiceover.RELAXED_MIN_HEARD - 0.86) < 1e-6
+    assert abs(phase5a_voiceover.RELAXED_MIN_HEARD_SHORT - 0.70) < 1e-6
+    assert abs(phase5a_voiceover.RELAXED_MAX_EXTRA - 0.085) < 1e-6
+    assert abs(phase5a_voiceover.RELAXED_MAX_EXTRA_SHORT - 0.15) < 1e-6
+    assert abs(phase5a_voiceover.ONSET_PAD_S - 0.025) < 1e-6
+    assert abs(phase5a_voiceover._FADE_S - 0.018) < 1e-6
+
+    # 1. ASR calibrated thresholds (normal vs short beats)
+    long_line = "अंधेरी सुरंग में एक डरावनी परछाई तेजी से आगे बढ़ती है।"
+    assert phase5a_voiceover.relaxed_heard_problem(long_line, {"start": 0.0, "heard": 0.76, "extra": 0.0}) is not None
+    assert phase5a_voiceover.relaxed_heard_problem(long_line, {"start": 0.0, "heard": 0.92, "extra": 0.09}) is not None
+    assert phase5a_voiceover.relaxed_heard_problem(long_line, {"start": 0.0, "heard": 0.90, "extra": 0.06}) is None
+
+    short_line = "लेकिन वो रुक गया।"  # <= 5 words -> relaxed short-beat grace
+    assert phase5a_voiceover.relaxed_heard_problem(short_line, {"start": 0.0, "heard": 0.75, "extra": 0.12}) is None
+    assert phase5a_voiceover.relaxed_heard_problem(short_line, {"start": 0.0, "heard": 0.65, "extra": 0.05}) is not None
+    assert phase5a_voiceover.relaxed_heard_problem(short_line, {"start": 0.0, "heard": 0.95, "extra": 0.18}) is not None
+
+    # 2. Double-speech / duplication guard (>1.35x length caught even when extra == 0.0)
+    words_once = [
+        [round(i * 0.35, 2), round(i * 0.35 + 0.30, 2), w]
+        for i, w in enumerate(phase5a_voiceover.spoken_words(long_line))
+    ]
+    hm_once = phase5a_voiceover.hearing_match(long_line, words_once)
+    assert not hm_once["double_speech"] and hm_once["dup_ratio"] <= 1.1
+    words_twice = words_once + [
+        [round(5.0 + w[0], 2), round(5.0 + w[1], 2), w[2]] for w in words_once
+    ]
+    hm_twice = phase5a_voiceover.hearing_match(long_line, words_twice)
+    assert hm_twice["double_speech"] and hm_twice["dup_ratio"] > 1.35, f"Expected double_speech=True, got {hm_twice}"
+    prob_dup = phase5a_voiceover.relaxed_heard_problem(long_line, hm_twice)
+    assert prob_dup is not None and "double-speech" in prob_dup
+
+    # 3. 25ms onset pad + 18ms tighten_pauses crossfade
+    rate = 24000
+    t_sig = np.linspace(0.0, 1.0, rate, endpoint=False)
+    sig_at_zero = (9000.0 * np.sin(2.0 * np.pi * 400.0 * t_sig)).astype("<i2")
+    padded, _, _ = phase5a_voiceover.trim_silence(sig_at_zero, rate)
+    assert len(padded) >= len(sig_at_zero) + int(0.024 * rate), "Expected >=25ms pre-onset safety pad when TTS begins at sample 0"
+
+    paused = np.concatenate([sig_at_zero[: rate // 3], np.zeros(int(0.8 * rate), dtype="<i2"), sig_at_zero[: rate // 3]])
+    tightened, removed_s = phase5a_voiceover.tighten_pauses(paused, rate)
+    assert removed_s > 0.3 and len(tightened) < len(paused)
+
+    # 4. Strict WAV byte-integrity verification catches truncated downloads
+    good_wav = tmp / "good_voice.wav"
+    with wave.open(str(good_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(sig_at_zero.tobytes())
+    dur_ok, sr_ok = prepare_kaggle_voice_job.verify_wav_byte_integrity(good_wav)
+    assert abs(dur_ok - 1.0) < 1e-4 and sr_ok == 24000
+
+    trunc_wav = tmp / "trunc_voice.wav"
+    raw_bytes = good_wav.read_bytes()
+    trunc_wav.write_bytes(raw_bytes[:-1000])  # keep valid 44-byte RIFF header, drop trailing PCM!
+    try:
+        prepare_kaggle_voice_job.verify_wav_byte_integrity(trunc_wav)
+        raise AssertionError("Truncated WAV file must raise ValueError!")
+    except ValueError as exc:
+        assert "Truncated WAV" in str(exc)
+
+
 def main() -> int:
     _test_watermark_placement()
     _test_romcom_genre_adaptation()
@@ -954,6 +1021,7 @@ def main() -> int:
         _test_fixes_2_to_7(tmp)
         _test_visual_pacing_v3(tmp)
         _test_panel_weights_render_and_gpu_gate(tmp)
+        _test_cat3_asr_wav_and_fade_fixes(tmp)
     print(
         "ALL PHASE 8 TESTS PASSED: top-right watermark, Ep1/Ep2/Mega single color-matched outro, CH 1-6 badge, "
         "timestamps, duplicate Chapter prefix strip, batching, auth dataset, Option A status, calibration leak guards, "
