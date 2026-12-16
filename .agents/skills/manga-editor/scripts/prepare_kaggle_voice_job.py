@@ -241,6 +241,50 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from schemas import StoryboardDoc, TimelineDoc  # noqa: E402
+from validate_stage import audit_storyboard_sync, compute_storyboard_sha256  # noqa: E402
+
+
+def _enforce_pre_voiceover_sync_audit(
+    sb_path: Path,
+    sb_data: dict,
+    skip_sync_audit: bool = False,
+) -> str | None:
+    """Block Phase 5A packaging/enqueue if structural sync fails or sync_audit_report.json is missing/stale."""
+    panels_path = sb_path.parent / "panels.json"
+    panels_data = json.loads(panels_path.read_text(encoding="utf-8-sig")) if panels_path.is_file() else None
+    audit = audit_storyboard_sync(sb_data, panels_data=panels_data)
+    if audit["errors"]:
+        return "Pre-Voiceover Sync Audit structural failure: " + "; ".join(audit["errors"])
+
+    if panels_data is not None and not skip_sync_audit:
+        report_path = sb_path.parent / "sync_audit" / "sync_audit_report.json"
+        if not report_path.is_file():
+            return (
+                f"Pre-Voiceover Sync Audit gate blocked {sb_path.name}: missing {report_path}. "
+                f"Run `validate_stage.py --stage storyboard --file \"{sb_path}\" --sync-audit` "
+                "and inspect sync_audit/sync_audit_*.jpg first."
+            )
+        try:
+            rep = json.loads(report_path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            return f"Pre-Voiceover Sync Audit gate blocked {sb_path.name}: unreadable {report_path} ({exc})."
+        expected_sha = compute_storyboard_sha256(sb_data)
+        if rep.get("status") != "PASS" or rep.get("vision_sync_approved") is not True:
+            return (
+                f"Pre-Voiceover Sync Audit gate blocked {sb_path.name}: "
+                f"status={rep.get('status')!r}, vision_sync_approved={rep.get('vision_sync_approved')!r}. "
+                "Inspect sync_audit/sync_audit_*.jpg via read_file and run "
+                f"`validate_stage.py --stage storyboard --file \"{sb_path}\" --approve-sync-audit` first."
+            )
+        if rep.get("storyboard_sha256") != expected_sha:
+            return (
+                f"Pre-Voiceover Sync Audit is stale ({sb_path.name} changed since last approval). "
+                f"Re-run `--sync-audit`, inspect refreshed sheets, and run `--approve-sync-audit`."
+            )
+        sheets = rep.get("sheets") or []
+        if not sheets or not any(Path(s).is_file() for s in sheets):
+            return f"Pre-Voiceover Sync Audit gate blocked {sb_path.name}: no sync_audit_*.jpg sheet found."
+    return None
 
 
 def _compress_inline_b64(payload: object) -> str:
@@ -269,6 +313,12 @@ def cmd_package(args: argparse.Namespace) -> int:
             return 1
         sb_data = json.loads(sb_path.read_text(encoding="utf-8-sig"))
         sb_model = StoryboardDoc.model_validate(sb_data)
+        gate_err = _enforce_pre_voiceover_sync_audit(
+            sb_path, sb_data, skip_sync_audit=getattr(args, "skip_sync_audit", False)
+        )
+        if gate_err:
+            print(f"ERROR: {gate_err}", file=sys.stderr)
+            return 1
         if sb_model.chapter_id in seen_ch_ids:
             print(f"ERROR: duplicate chapter_id {sb_model.chapter_id!r} in --storyboards", file=sys.stderr)
             return 1
@@ -658,6 +708,13 @@ def cmd_enqueue(args: argparse.Namespace) -> int:
         print(f"ERROR: storyboard not found: {args.storyboard}", file=sys.stderr)
         return 1
     sb_data = json.loads(args.storyboard.read_text(encoding="utf-8-sig"))
+    StoryboardDoc.model_validate(sb_data)
+    gate_err = _enforce_pre_voiceover_sync_audit(
+        args.storyboard, sb_data, skip_sync_audit=getattr(args, "skip_sync_audit", False)
+    )
+    if gate_err:
+        print(f"ERROR: {gate_err}", file=sys.stderr)
+        return 1
     res = enqueue_storyboard(sb_data, queue_dataset=args.queue_dataset, transport_dir=args.transport_dir, token=args.token)
     print(json.dumps(res, indent=2))
     return 0
@@ -911,6 +968,7 @@ def build_parser() -> argparse.ArgumentParser:
     pkg.add_argument("--no-auth", action="store_true", help="Do not auto-attach private Kaggle auth dataset.")
     pkg.add_argument("--no-gpu", action="store_true", help="Package as CPU-only notebook (0 GPU quota, e.g. for dry-synth verification).")
     pkg.add_argument("--dry-synth", action="store_true", help="Bake MANGA_DRY_SYNTH=1 default into packaged script.")
+    pkg.add_argument("--skip-sync-audit", action="store_true", help="Bypass Pre-Voiceover Sync Audit sheet gate (debug only).")
     pkg.add_argument("--token", default=None, help="Optional Kaggle Bearer token for cache/auth dataset lookup.")
     pkg.set_defaults(func=cmd_package)
 
@@ -942,6 +1000,7 @@ def build_parser() -> argparse.ArgumentParser:
     enq.add_argument("--storyboard", required=True, type=Path, help="Path to validated chapter storyboard.json.")
     enq.add_argument("--queue-dataset", default="", help="Kaggle queue dataset (<owner>/<slug>).")
     enq.add_argument("--transport-dir", type=Path, default=None, help="Local transport directory for dry-run tests.")
+    enq.add_argument("--skip-sync-audit", action="store_true", help="Bypass Pre-Voiceover Sync Audit sheet gate (debug only).")
     enq.add_argument("--token", default=None, help="Optional Kaggle Bearer API token.")
     enq.set_defaults(func=cmd_enqueue)
 
