@@ -553,37 +553,13 @@ def _make_blurred_backdrop(panel_rgb: Image.Image, overscan_pad: int = 0) -> Ima
 
 
 def _trim_white_gutter_overhang(img: Image.Image) -> Image.Image:
-    """Trim overhanging top/bottom white gutter strips & outer white margins at render time."""
+    """Trim outer white hairline edges first, then overhanging top/bottom white or black empty gutter bars."""
     arr = np.asarray(img)
     h, w = arr.shape[:2]
     if h < 80 or w < 80:
         return img
 
-    white = np.min(arr, axis=2) >= 245
-    row_white = white.mean(axis=1)
-    row_luma = arr.mean(axis=(1, 2))
-    max_y_trim = int(h * 0.30)
-
-    top = 0
-    while top < max_y_trim and row_white[top] >= 0.65:
-        top += 1
-    if 0 < top < max_y_trim:
-        # Skip thin dark panel border line (<= 8 px) right below the white gutter
-        b = top
-        while b < min(h, top + 8) and row_luma[b] < 135:
-            b += 1
-        top = b
-
-    bottom = h - 1
-    min_y_bottom = h - max_y_trim
-    while bottom > min_y_bottom and row_white[bottom] >= 0.65:
-        bottom -= 1
-    if min_y_bottom < bottom < h - 1:
-        b = bottom
-        while b > max(0, bottom - 8) and row_luma[b] < 135:
-            b -= 1
-        bottom = b
-
+    white = np.min(arr, axis=2) >= 242
     col_white = white.mean(axis=0)
     max_x_trim = int(w * 0.12)
     left = 0
@@ -593,22 +569,83 @@ def _trim_white_gutter_overhang(img: Image.Image) -> Image.Image:
     while right > w - max_x_trim and col_white[right] >= 0.94:
         right -= 1
 
+    # Remove 1-4px PDF render bright hairline edges on dark interior panels BEFORE row-std gutter scan
+    if (right + 1 - left) >= 160 and float(arr[:, left + 16 : right - 15, :].mean()) < 75.0:
+        col_bright = (np.min(arr, axis=2) >= 225).mean(axis=0)
+        el = 0
+        while el < 4 and left + el < right and col_bright[left + el] >= 0.65:
+            el += 1
+        er = 0
+        while er < 4 and right - er > left and col_bright[right - er] >= 0.65:
+            er += 1
+        left += el
+        right -= er
+
+    sub = arr[:, left : right + 1, :]
+    sub_w = sub.shape[1]
+    margin_ignore = max(6, int(round(sub_w * 0.015))) if sub_w >= 120 else 0
+    core = sub[:, margin_ignore : sub_w - margin_ignore, :] if margin_ignore > 0 else sub
+
+    core_white = (np.min(core, axis=2) >= 242).mean(axis=1)
+    core_black = (np.max(core, axis=2) <= 20).mean(axis=1)
+    core_std = core.std(axis=(1, 2))
+    is_empty = (core_white >= 0.65) | ((core_black >= 0.97) & (core_std < 8.0))
+    row_luma = core.mean(axis=(1, 2))
+    max_y_trim = int(h * 0.65)
+
+    top = 0
+    while top < max_y_trim and is_empty[top]:
+        top += 1
+    if 0 < top < max_y_trim:
+        # Skip thin isolated outer border line (<= 8 px) followed by more blank gutter, else keep panel border
+        b = top
+        while b < min(h, top + 8) and not is_empty[b] and row_luma[b] < 135:
+            b += 1
+        if b > top and b < min(h, top + 10) and is_empty[b]:
+            g = b
+            while g < max_y_trim and is_empty[g]:
+                g += 1
+            if (g - b) >= 20:
+                top = g
+        elif core_white[top - 1] >= 0.65:
+            top = b
+
+    bottom = h - 1
+    min_y_bottom = h - max_y_trim
+    while bottom > min_y_bottom and is_empty[bottom]:
+        bottom -= 1
+    if min_y_bottom < bottom < h - 1:
+        b = bottom
+        while b > max(0, bottom - 8) and not is_empty[b] and row_luma[b] < 135:
+            b -= 1
+        if b < bottom and b > max(0, bottom - 10) and is_empty[b]:
+            g = b
+            while g > min_y_bottom and is_empty[g]:
+                g -= 1
+            if (b - g) >= 20:
+                bottom = g
+        elif core_white[bottom + 1] >= 0.65:
+            bottom = b
+
     new_h = (bottom + 1) - top
     new_w = (right + 1) - left
-    if new_h >= int(h * 0.45) and new_w >= int(w * 0.60) and (top > 0 or bottom < h - 1 or left > 0 or right < w - 1):
+    if new_h >= max(48, int(h * 0.20)) and new_w >= max(48, int(w * 0.60)) and (top > 0 or bottom < h - 1 or left > 0 or right < w - 1):
         return img.crop((left, top, right + 1, bottom + 1))
     return img
+
+
+def _build_panel_shadow_only(target_w: int, target_h: int, pad: int = 28, radius: int = 12) -> Image.Image:
+    """Create only the centered soft drop-shadow RGBA layer for a dead-center locked panel viewport."""
+    shadow = Image.new("RGBA", (target_w + 2 * pad, target_h + 2 * pad), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(shadow)
+    draw.rectangle([pad - 4, pad + 6, pad + target_w + 4, pad + target_h + 14], fill=(0, 0, 0, 195))
+    return shadow.filter(ImageFilter.GaussianBlur(radius=radius))
 
 
 def _panel_with_shadow(img: Image.Image, target_w: int, target_h: int, pad: int = 28, radius: int = 12) -> Image.Image:
     """Resize raw panel cleanly with an enhanced soft dark drop shadow baked onto padded RGBA sprite."""
     fg = img.resize((target_w, target_h), Image.Resampling.LANCZOS).convert("RGBA")
-    sprite = Image.new("RGBA", (target_w + 2 * pad, target_h + 2 * pad), (0, 0, 0, 0))
-    shadow = Image.new("RGBA", (target_w + 2 * pad, target_h + 2 * pad), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(shadow)
-    draw.rectangle([pad - 4, pad + 6, pad + target_w + 4, pad + target_h + 14], fill=(0, 0, 0, 195))
-    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=radius))
-    sprite.paste(shadow, (0, 0))
+    sprite = _build_panel_shadow_only(target_w, target_h, pad=pad, radius=radius)
     sprite.paste(fg, (pad, pad))
     return sprite
 
@@ -758,7 +795,7 @@ def _compute_panel_pose(
     elif pname in ("pan", "panoramic_fade"):
         direction = params.get("direction", "right")
         dist = min(0.18, float(params.get("distance", 0.08)))
-        scale = min(max_sc, 1.0 + dist * 0.55)
+        scale = min(max_sc, max(1.06, 1.0 + dist * 0.65))
         shift_x = sp["draw_w"] * dist * (eased - 0.5)
         shift_y = sp["draw_h"] * dist * (eased - 0.5)
         if direction == "left":
@@ -788,6 +825,66 @@ def _compute_panel_pose(
     return dx, dy, scale, opacity, focus
 
 
+def _render_panel_locked_dead_center(
+    canvas: Image.Image,
+    sp: dict,
+    dx: float,
+    dy: float,
+    scale: float,
+    opacity: float,
+    focus: tuple[float, float],
+) -> None:
+    """Lock the outer panel viewport dead-center on 1920x1080 (+/-0px) and clamp zoom/pan strictly inside."""
+    if opacity <= 0.01:
+        return
+
+    dw = int(sp["draw_w"])
+    dh = int(sp["draw_h"])
+    pad = int(sp.get("shadow_pad", 28))
+    box_x = (CANVAS_W - dw) // 2
+    box_y = (CANVAS_H - dh) // 2
+
+    shadow_card = sp.get("shadow_card")
+    if shadow_card is not None:
+        if opacity < 0.999:
+            sh_copy = shadow_card.copy()
+            sh_copy.putalpha(sh_copy.getchannel("A").point(lambda v: int(v * opacity)))
+            canvas.alpha_composite(sh_copy, (box_x - pad, box_y - pad))
+        else:
+            canvas.alpha_composite(shadow_card, (box_x - pad, box_y - pad))
+
+    fg: Image.Image = sp["fg"]
+    eff_scale = max(1.0, float(scale))
+    max_ix = max(0.0, (eff_scale - 1.0) * dw * 0.5)
+    max_iy = max(0.0, (eff_scale - 1.0) * dh * 0.5)
+    # Only offset toward focus proportionally to zoom margin so scale=1.0 stays dead-center without exposing gaps
+    fx_shift = (0.5 - float(focus[0])) * max_ix * 2.0
+    fy_shift = (0.5 - float(focus[1])) * max_iy * 2.0
+    inner_dx = max(-max_ix, min(max_ix, float(dx) + fx_shift))
+    inner_dy = max(-max_iy, min(max_iy, float(dy) + fy_shift))
+
+    if eff_scale <= 1.0005 and abs(inner_dx) < 0.25 and abs(inner_dy) < 0.25:
+        warped = fg.copy() if opacity < 0.999 else fg
+    else:
+        inv_s = 1.0 / eff_scale
+        cx_dst = dw * 0.5 + inner_dx
+        cy_dst = dh * 0.5 + inner_dy
+        c = (dw * 0.5) - inv_s * cx_dst
+        f = (dh * 0.5) - inv_s * cy_dst
+        warped = fg.transform(
+            (dw, dh),
+            Image.Transform.AFFINE,
+            (inv_s, 0.0, c, 0.0, inv_s, f),
+            resample=Image.Resampling.BILINEAR,
+        )
+
+    if opacity < 0.999:
+        if warped is fg:
+            warped = fg.copy()
+        warped.putalpha(warped.getchannel("A").point(lambda v: int(v * opacity)))
+    canvas.alpha_composite(warped, (box_x, box_y))
+
+
 def _render_single_beat_frame(
     backdrop: Image.Image,
     sprites: list[dict],
@@ -797,7 +894,7 @@ def _render_single_beat_frame(
     ambient: str,
     global_t: float,
 ) -> Image.Image:
-    """Render one clean upright (0-deg) full-height 1920x1080 RGB frame with soft drop shadow."""
+    """Render one clean upright (0-deg) dead-center locked 1920x1080 RGB frame with soft drop shadow."""
     t_norm = min(1.0, max(0.0, t_s / max(0.05, dur_s)))
     pname = preset["name"]
     params = preset.get("params") or {}
@@ -812,10 +909,7 @@ def _render_single_beat_frame(
             (CANVAS_W, CANVAS_H), Image.Resampling.BILINEAR
         ).convert("RGBA")
         dx, dy, scale, opacity, focus = _compute_panel_pose(sp, sub_t, sub_dur, preset, is_multi_sub=True)
-        _paste_transformed_sprite(
-            canvas, sp["sprite"], sp["cx"] + dx, sp["cy"] + dy,
-            scale=scale, angle_deg=0.0, opacity=opacity, src_focus=focus,
-        )
+        _render_panel_locked_dead_center(canvas, sp, dx, dy, scale, opacity, focus)
         return _apply_continuous_ambient(canvas.convert("RGB"), ambient, global_t)
 
     sp = sprites[0]
@@ -824,10 +918,7 @@ def _render_single_beat_frame(
         (CANVAS_W, CANVAS_H), Image.Resampling.BILINEAR
     ).convert("RGBA")
     dx, dy, scale, opacity, focus = _compute_panel_pose(sp, t_s, dur_s, preset, is_multi_sub=False)
-    _paste_transformed_sprite(
-        canvas, sp["sprite"], sp["cx"] + dx, sp["cy"] + dy,
-        scale=scale, angle_deg=0.0, opacity=opacity, src_focus=focus,
-    )
+    _render_panel_locked_dead_center(canvas, sp, dx, dy, scale, opacity, focus)
     if pname == "hud_popup":
         _draw_hud_popup(
             canvas,
@@ -845,7 +936,7 @@ def _prepare_beat_assets(
     panels_by_id: dict[str, dict],
     job_dir: Path,
 ) -> tuple[Image.Image, list[dict]]:
-    """Precompute blurred backdrops + full-height upright padded shadow sprites once per beat."""
+    """Precompute blurred backdrops + centered foreground layers & shadow cards once per beat."""
     pids = beat["panel_ids"]
     raw_imgs = [
         _trim_white_gutter_overhang(Image.open(job_dir / panels_by_id[pid]["image_path"]).convert("RGB"))
@@ -856,8 +947,16 @@ def _prepare_beat_assets(
     for im in raw_imgs:
         dw, dh = _fit_contain_size(im.width, im.height, CANVAS_W, CANVAS_H)
         max_sc = min(MAX_UPSCALE, max(1.0, (im.width * MAX_UPSCALE) / max(1, dw)))
+        fg = im.resize((dw, dh), Image.Resampling.LANCZOS).convert("RGBA")
+        shadow_pad = 28
+        shadow_card = _build_panel_shadow_only(dw, dh, pad=shadow_pad, radius=12)
+        sprite_compat = shadow_card.copy()
+        sprite_compat.paste(fg, (shadow_pad, shadow_pad))
         sprites.append({
-            "sprite": _panel_with_shadow(im, dw, dh, pad=28, radius=12),
+            "fg": fg,
+            "shadow_card": shadow_card,
+            "shadow_pad": shadow_pad,
+            "sprite": sprite_compat,
             "backdrop": _make_blurred_backdrop(im),
             "cx": CANVAS_W / 2,
             "cy": CANVAS_H / 2,
@@ -914,8 +1013,39 @@ def _init_worker(ctx: dict) -> None:
     _W_CTX = ctx
 
 
+def _stylize_watermark_with_dark_stroke(wm: Image.Image) -> Image.Image:
+    """Ensure top-right 'え' watermark carries a dark outer stroke + shadow so it stays legible on white & black."""
+    rgba = wm.convert("RGBA")
+    arr = np.asarray(rgba, dtype=np.uint8)
+    # Extract crisp bright glyph pixels (white foreground) regardless of prior faint blur halo
+    luma = arr[:, :, :3].mean(axis=2)
+    alpha = arr[:, :, 3]
+    glyph_a = np.where((luma >= 180) & (alpha >= 28), np.clip(alpha.astype(np.float32) * 2.1, 0, 240), 0).astype(np.uint8)
+    if glyph_a.max() == 0:
+        return rgba
+
+    fg_mask = Image.fromarray(glyph_a, mode="L")
+    fg_white = Image.new("RGBA", rgba.size, (255, 255, 255, 0))
+    fg_white.putalpha(fg_mask)
+
+    # Crisp dark outline + soft drop shadow behind white glyph
+    stroke_mask = fg_mask.filter(ImageFilter.MaxFilter(5))
+    stroke_layer = Image.new("RGBA", rgba.size, (8, 10, 16, 0))
+    stroke_layer.putalpha(stroke_mask.point(lambda v: int(min(220, v * 0.90))))
+
+    shadow_mask = fg_mask.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(radius=3.0))
+    shadow_layer = Image.new("RGBA", rgba.size, (0, 0, 0, 0))
+    shadow_layer.putalpha(shadow_mask.point(lambda v: int(min(185, v * 0.78))))
+
+    out = Image.new("RGBA", rgba.size, (0, 0, 0, 0))
+    out.alpha_composite(shadow_layer, (1, 2))
+    out.alpha_composite(stroke_layer, (0, 0))
+    out.alpha_composite(fg_white, (0, 0))
+    return out
+
+
 def _load_watermark(job_dir: Path) -> Image.Image | None:
-    """Locate bundled transparent top-right 'え' watermark PNG (zero system font dependency)."""
+    """Locate bundled transparent top-right 'え' watermark PNG and ensure high contrast on white & black."""
     shared_root = Path("/tmp/phase5b_shared") if os.path.isdir("/tmp") else (job_dir / "_shared")
     candidates = [
         job_dir / "assets" / "watermark_e.png",
@@ -927,7 +1057,8 @@ def _load_watermark(job_dir: Path) -> Image.Image | None:
         candidates.extend(Path(p) for p in sorted(glob.glob("/kaggle/input/**/watermark_e.png", recursive=True)))
     for cand in candidates:
         if cand.is_file():
-            return Image.open(cand).convert("RGBA")
+            with Image.open(cand) as im:
+                return _stylize_watermark_with_dark_stroke(im)
     return None
 
 
