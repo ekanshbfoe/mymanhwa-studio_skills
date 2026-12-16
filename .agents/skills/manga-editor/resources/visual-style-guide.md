@@ -54,6 +54,7 @@ Ported from `drama3.py` & `episode.ts` (`buildEpisodeSpec`):
   - `post_padding = 0.12 s` (120 ms breath after voice ends)
   - `max_transition = 0.30 s` (keep recap pacing snappy)
 - **No Voice Overlap**: A transition into beat `N+1` starts after beat `N`'s narration clip finishes (`beat[N].duration - transition_in[N+1].duration >= beat[N].audio_duration`).
+- **Multi-Panel Beat Timing (`panel_weights`)**: When a beat groups `2–3` panels (`1–2` default; `3` only for fast action/montage), optional positive `panel_weights` allocate uneven share of `beat_duration` (normalized to `1.0`, minimum `0.05` per panel) so brief setup shots yield promptly to reveal panels instead of using a blind equal `1/N` split.
 
 ---
 

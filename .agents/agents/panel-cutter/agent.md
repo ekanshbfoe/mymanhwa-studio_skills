@@ -54,8 +54,8 @@ If no pages should be dropped, return `{"dropped_pages": [], "reasons": {}}`.
    - If a speech bubble or narration box sits **inside or tightly attached to an artwork panel**, keep it inside that artwork panel's single bounding box in `"panels"` (you do not need to duplicate in-panel dialogue into `gutter_texts` unless it floats outside the art in a gutter).
 2. **KEEP Styled System/HUD Windows & Ornate Lore/Title Cards in `"panels"`**:
    - **DO** box styled RPG System status windows (blue/glowing UI panels, quest alerts, stat sheets) and ornate/decorated chapter title cards or framed lore banners in `"panels"`.
-3. **SPLIT Distinct Panels Separated by Thick Gutters (Never Merge Double Panels)**:
-   - If two distinct panels are separated by a horizontal white or black gutter band (even `25–40 px`), output **two separate bounding boxes**—never one combined box spanning both panels across a thick gutter.
+3. **SPLIT Distinct Panels Separated by Thick Gutters (Visual-Moment Boundaries)**:
+   - If two distinct panels are separated by a horizontal white or black gutter band (even `25–40 px`), output **two separate bounding boxes**—never one combined box spanning both panels across a thick gutter. Keeping distinct moments cleanly separated allows Step 3 to maintain strict `1:1` visual-boundary beats and accurate `panel_weights` timing.
 4. **KEEP Tall Vertical Splashes Unbroken**:
    - **NEVER** split a single continuous vertical splash, landscape shot, energy beam, or character reveal into multiple horizontal slices. Emit **one tall bounding box** covering the entire continuous artwork.
 5. **Preserve Artwork Bubbles, SFX & Faces**:

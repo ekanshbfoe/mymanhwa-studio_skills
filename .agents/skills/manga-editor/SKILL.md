@@ -44,7 +44,7 @@ Invoke scripts deterministically (`run_script` / `python .agents/skills/manga-ed
 | `crop_and_prep_16x9.py` | Crop directly from source pages, seam-union & validate | `--work-dir --detections --chapter-number --series-slug` |
 | `build_contact_sheets.py` | Build 4x4 curate / 3x2 story sheets | `--work-dir --preset [curate\|story]` |
 | `apply_curation.py` | Transfer gutter text & renumber panels | `--work-dir --curation` |
-| `validate_stage.py` | Validate JSON stages against Pydantic schemas | `--stage --file` |
+| `validate_stage.py` | Validate stage JSONs & 2-step Pre-Voiceover Sync Audit | `--stage --file [--panels] [--sync-audit\|--approve-sync-audit]` |
 | `apply_memory_delta.py` | Update `series_bible.json` & 3-tier memory | `--series --delta` |
 | `prepare_kaggle_voice_job.py` | Package/guard/push/enqueue/auth/verify Phase 5A TTS | `[package\|guard\|push\|enqueue\|status\|sync-auth\|verify]` |
 | `prepare_kaggle_render_job.py` | Sync shared assets + package lossless WebP CPU render + verify MP4 | `[sync-assets\|package\|verify]` |
@@ -80,10 +80,16 @@ New series: `python .agents/skills/manga-editor/scripts/init_series.py --slug <s
 Run **directly in the main conversation** (no subagents):
 1. Build 3x2 story sheets: `python .agents/skills/manga-editor/scripts/build_contact_sheets.py --work-dir "<work_dir>" --preset story`.
 2. Read `series/<slug>/series_bible.json`, `story_memory.md`, `chapters/ch_{N-1:04d}/summary.md` (if `N > 1`), `<work_dir>/panels.json` (`gutter_text_before`/`after`), and the style/narration/audio guides.
-3. View `story_sheets/story_*.jpg` with `read_file` in reading order and write `storyboard.json` + `memory_delta.json` following Avni's detailed explanation voice in [narration-rules.md](resources/narration-rules.md) (insider `b_0001` curiosity hook, sticky names within 20–30s, natural spoken Hinglish with zero bookish Hindi/calques, varied dialogue structures, warm dost reactions without over-explaining jokes, subscribe-free curiosity chapter ending, `>= 50%` Devanagari, English loanwords in Latin, zero Romanized Hindi, valid upright presets/transitions/SFX).
-4. Validate & commit:
+3. View `story_sheets/story_*.jpg` with `read_file` in reading order and write `storyboard.json` + `memory_delta.json` following Avni's detailed explanation voice in [narration-rules.md](resources/narration-rules.md) (insider `b_0001` curiosity hook, sticky names within 20–30s, natural spoken Hinglish with zero bookish Hindi/calques, varied dialogue structures, warm dost reactions without over-explaining jokes, subscribe-free curiosity chapter ending, `>= 50%` Devanagari, English loanwords in Latin, zero Romanized Hindi, valid upright presets/transitions/SFX) AND **Panel-First Sync Rules (Strict)**:
+   - **Panel-First Grouping:** Group panels into visual moments FIRST (`1–2` panels per beat by default; `3` panels ONLY for fast action/montage). Whenever a brief setup panel (e.g., shoe, hand, door sliver) precedes a reveal inside one beat, **require `panel_weights`** (e.g. `[0.15, 0.35, 0.50]`) so `phase5b_render_cpu.py` gives the reveal full cue-aligned screen time instead of an equal split.
+   - **Strict Visual-Boundary Rule:** Each beat's Hindi narration must describe **ONLY** what visibly happens inside its own `panel_ids`—never narrating a reveal, object, or action sitting in the previous or next beat.
+4. **Two-Step Pre-Voiceover Sync Audit Gate (Blocks Kaggle GPU Until Vision Review Approves):**
    ```bash
-   python .agents/skills/manga-editor/scripts/validate_stage.py --stage storyboard --file "<work_dir>/storyboard.json"
+   python .agents/skills/manga-editor/scripts/validate_stage.py --stage storyboard --file "<work_dir>/storyboard.json" --sync-audit
+   ```
+   Visually inspect every generated `sync_audit/sync_audit_*.jpg` sheet via `read_file` to confirm every beat's narration matches its exact displayed panel(s) with zero `±1` beat drift (while status is `PENDING_VISION_REVIEW`, `prepare_kaggle_voice_job.py` blocks GPU packaging/enqueue). Once verified cleanly, approve & commit memory:
+   ```bash
+   python .agents/skills/manga-editor/scripts/validate_stage.py --stage storyboard --file "<work_dir>/storyboard.json" --approve-sync-audit
    python .agents/skills/manga-editor/scripts/validate_stage.py --stage memory_delta --file "<work_dir>/memory_delta.json"
    python .agents/skills/manga-editor/scripts/apply_memory_delta.py --series "<slug>" --delta "<work_dir>/memory_delta.json"
    ```
