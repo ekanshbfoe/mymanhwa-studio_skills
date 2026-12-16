@@ -164,28 +164,237 @@ def _extract_chunk_detections(
     return panels_by_chunk, gutters_by_chunk
 
 
+def _shave_horizontal_edges(
+    img: Image.Image,
+    shave_px: int = 4,
+    min_width: int = 160,
+) -> tuple[Image.Image, int, int]:
+    """Shave 3-4px off outer PDF render edges + any remaining uniform white side hairlines/pillars."""
+    w, h = img.size
+    if shave_px <= 0 or w < min_width:
+        return img, 0, 0
+    shave = min(shave_px, max(0, (w - MIN_PANEL_DIM_PX) // 2))
+    if shave <= 0:
+        return img, 0, 0
+    cropped = img.crop((shave, 0, w - shave, h))
+    extra_l = 0
+    extra_r = 0
+
+    arr = np.asarray(cropped, dtype=np.uint8)
+    cw = arr.shape[1]
+    if cw >= min_width:
+        col_min = np.min(arr, axis=2)
+        col_white_solid = (col_min >= 238).mean(axis=0)
+        max_white_cols = max(16, int(cw * 0.04))
+        while extra_l < max_white_cols and (cw - extra_l - extra_r) > MIN_PANEL_DIM_PX and col_white_solid[extra_l] >= 0.94:
+            extra_l += 1
+        while extra_r < max_white_cols and (cw - extra_l - extra_r) > MIN_PANEL_DIM_PX and col_white_solid[cw - 1 - extra_r] >= 0.94:
+            extra_r += 1
+
+        # Also trim up to 4 additional anti-aliased white hairline columns flanking an interior dark panel
+        if (cw - extra_l - extra_r) >= min_width and float(arr[:, extra_l + 16 : cw - extra_r - 16, :].mean()) < 90.0:
+            col_bright = (col_min >= 220).mean(axis=0)
+            for _ in range(4):
+                if extra_l + extra_r + 16 < cw and col_bright[extra_l] >= 0.65:
+                    extra_l += 1
+                else:
+                    break
+            for _ in range(4):
+                if extra_l + extra_r + 16 < cw and col_bright[cw - 1 - extra_r] >= 0.65:
+                    extra_r += 1
+                else:
+                    break
+
+        if extra_l > 0 or extra_r > 0:
+            cropped = cropped.crop((extra_l, 0, cw - extra_r, h))
+
+    return cropped, shave + extra_l, shave + extra_r
+
+
+def _trim_empty_vertical_gutters(img: Image.Image) -> tuple[Image.Image, int, int]:
+    """Trim pure white and pure black empty horizontal bars above/below artwork (and stray <=8px outer border slivers)."""
+    arr = np.asarray(img, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    if h < 8 or arr.size == 0:
+        return img, 0, h
+
+    margin_ignore = max(6, int(round(w * 0.015))) if w >= 120 else 0
+    core = arr[:, margin_ignore : w - margin_ignore, :] if margin_ignore > 0 else arr
+
+    row_mean = core.mean(axis=(1, 2))
+    row_std = core.std(axis=(1, 2))
+    white_row = ((np.min(core, axis=2) >= 240).mean(axis=1) >= 0.97) | ((row_std < 8.0) & (row_mean >= 240.0))
+    black_row = ((np.max(core, axis=2) <= 20).mean(axis=1) >= 0.97) | ((row_std < 8.0) & (row_mean <= 20.0))
+    is_empty = white_row | black_row
+
+    non_empty = np.flatnonzero(~is_empty)
+    if len(non_empty) == 0:
+        return img, 0, h
+
+    top = int(non_empty[0])
+    bottom = int(non_empty[-1]) + 1
+
+    # Peel a stray <=8px outer horizontal border line separated by >=20px of solid empty gutter (e.g. neighbor frame sliver)
+    while bottom - top > MIN_PANEL_DIM_PX:
+        run_end = top
+        while run_end < min(bottom, top + 9) and not is_empty[run_end]:
+            run_end += 1
+        if 0 < (run_end - top) <= 8 and run_end < bottom and is_empty[run_end]:
+            gap_end = run_end
+            while gap_end < bottom and is_empty[gap_end]:
+                gap_end += 1
+            if (gap_end - run_end) >= 20 and (bottom - gap_end) >= MIN_PANEL_DIM_PX:
+                top = gap_end
+                continue
+        break
+
+    while bottom - top > MIN_PANEL_DIM_PX:
+        run_start = bottom
+        while run_start > max(top, bottom - 9) and not is_empty[run_start - 1]:
+            run_start -= 1
+        if 0 < (bottom - run_start) <= 8 and run_start > top and is_empty[run_start - 1]:
+            gap_start = run_start
+            while gap_start > top and is_empty[gap_start - 1]:
+                gap_start -= 1
+            if (run_start - gap_start) >= 20 and (gap_start - top) >= MIN_PANEL_DIM_PX:
+                bottom = gap_start
+                continue
+        break
+
+    if top > 0 or bottom < h:
+        return img.crop((0, top, img.width, bottom)), top, bottom
+    return img, 0, h
+
+
+def _split_double_panel_crop(
+    img: Image.Image,
+    min_gutter_h: int = 120,
+    min_gutter_ratio: float = 0.12,
+    min_sub_h: int = 450,
+) -> list[tuple[Image.Image, int, int]]:
+    """Detect genuinely thick interior horizontal gutter bars separating two substantial panels and split cleanly."""
+    w, h = img.size
+    thresh_h = max(min_gutter_h, int(round(h * min_gutter_ratio)))
+    if h < (2 * min_sub_h + thresh_h):
+        return [(img, 0, h)]
+
+    arr = np.asarray(img, dtype=np.uint8)
+    margin_ignore = max(6, int(round(w * 0.015))) if w >= 120 else 0
+    core = arr[:, margin_ignore : w - margin_ignore, :] if margin_ignore > 0 else arr
+    row_std = core.std(axis=(1, 2))
+    white_row = (np.min(core, axis=2) >= 242).mean(axis=1) >= 0.985
+    black_row = (np.max(core, axis=2) <= 18).mean(axis=1) >= 0.985
+    is_gutter = (white_row | black_row) & (row_std < 9.0)
+
+    # Find thick interior contiguous gutter bands separating substantial panels (>= min_sub_h each)
+    candidate_bands: list[tuple[int, int]] = []
+    i = min_sub_h
+    limit = h - min_sub_h
+    while i < limit:
+        if not is_gutter[i]:
+            i += 1
+            continue
+        j = i + 1
+        while j < h and is_gutter[j]:
+            j += 1
+        if (j - i) >= thresh_h and i >= min_sub_h and (h - j) >= min_sub_h:
+            candidate_bands.append((i, j))
+        i = j
+
+    if not candidate_bands:
+        return [(img, 0, h)]
+
+    # Keep only split points where every resulting trimmed sub-panel stays substantial (>= min_sub_h)
+    valid_bands: list[tuple[int, int]] = []
+    prev_y = 0
+    for idx_b, (b0, b1) in enumerate(candidate_bands):
+        next_limit = candidate_bands[idx_b + 1][0] if idx_b + 1 < len(candidate_bands) else h
+        left_probe = img.crop((0, prev_y, w, b0))
+        _, ly0, ly1 = _trim_empty_vertical_gutters(left_probe)
+        left_probe.close()
+        right_probe = img.crop((0, b1, w, next_limit))
+        _, ry0, ry1 = _trim_empty_vertical_gutters(right_probe)
+        right_probe.close()
+        if (ly1 - ly0) >= min_sub_h and (ry1 - ry0) >= min_sub_h:
+            valid_bands.append((b0, b1))
+            prev_y = b1
+
+    if not valid_bands:
+        return [(img, 0, h)]
+
+    segments: list[tuple[int, int]] = []
+    cursor = 0
+    for b0, b1 in valid_bands:
+        segments.append((cursor, b0))
+        cursor = b1
+    segments.append((cursor, h))
+
+    out: list[tuple[Image.Image, int, int]] = []
+    for sy0, sy1 in segments:
+        raw_sub = img.crop((0, sy0, w, sy1))
+        trimmed_sub, ty0, ty1 = _trim_empty_vertical_gutters(raw_sub)
+        if trimmed_sub is not raw_sub:
+            raw_sub.close()
+        if trimmed_sub.height >= min_sub_h:
+            out.append((trimmed_sub, sy0 + ty0, sy0 + ty1))
+        else:
+            trimmed_sub.close()
+    return out or [(img, 0, h)]
+
+
+def _is_zero_value_filler_panel(
+    img: Image.Image,
+    blank_threshold: float = 0.85,
+) -> tuple[bool, str]:
+    """Conservative visual-content floor: flag >85% blank void OR flat low-detail achromatic cloud/sky filler."""
+    if img.width < MIN_PANEL_DIM_PX or img.height < MIN_PANEL_DIM_PX:
+        return True, f"too_small_{img.width}x{img.height}"
+    arr = np.asarray(img.convert("RGB") if img.mode != "RGB" else img, dtype=np.uint8)
+    if arr.size == 0:
+        return True, "empty"
+
+    h, w = arr.shape[:2]
+    white_frac = float((np.min(arr, axis=2) >= 238).mean())
+    black_frac = float((np.max(arr, axis=2) <= 20).mean())
+    dom_frac = max(white_frac, black_frac)
+
+    gy = np.abs(arr[1:].astype(np.int16) - arr[:-1].astype(np.int16)).max(axis=2) > 22
+    gx = np.abs(arr[:, 1:].astype(np.int16) - arr[:, :-1].astype(np.int16)).max(axis=2) > 22
+    edge_frac = float(0.5 * (gy.mean() + gx.mean()))
+
+    bg_val = 255 if white_frac >= black_frac else 0
+    diff = np.max(np.abs(arr.astype(np.int16) - bg_val), axis=2)
+    ink_frac = float((diff > 32).mean())
+    kind = "white" if white_frac >= black_frac else "black"
+
+    # Track 1: >85% solid white/black void with minimal detail (and tiny >88% blank ellipsis/edge slivers)
+    if dom_frac > blank_threshold:
+        if dom_frac > 0.94 and ink_frac < 0.035:
+            return True, f"filler_{kind}_{dom_frac * 100:.1f}%_ink_{ink_frac * 100:.2f}%"
+        if h < 220 and dom_frac > 0.88 and edge_frac < 0.012:
+            return True, f"filler_sliver_{kind}_{dom_frac * 100:.1f}%_edge_{edge_frac * 100:.2f}%"
+        if ink_frac < 0.045 and edge_frac < 0.015:
+            return True, f"filler_{kind}_{dom_frac * 100:.1f}%_edge_{edge_frac * 100:.2f}%"
+
+    # Track 2: Flat low-detail achromatic cloud/fog/sky boxes (keeps colorful night skies like 1:09:05 intact)
+    pad_y = min(16, h // 8)
+    pad_x = min(16, w // 8)
+    core = arr[pad_y : max(pad_y + 1, h - pad_y), pad_x : max(pad_x + 1, w - pad_x), :]
+    core_std = float(core.mean(axis=2).std())
+    chroma = float((core.max(axis=2).astype(np.int16) - core.min(axis=2).astype(np.int16)).mean())
+    if edge_frac <= 0.0075 and core_std <= 35.0 and chroma <= 5.0 and (white_frac >= 0.45 or black_frac >= 0.45):
+        return True, f"filler_flat_cloud_edge_{edge_frac * 100:.2f}%_std_{core_std:.1f}_chroma_{chroma:.1f}"
+
+    return False, ""
+
+
 def _trim_fade_y_bounds_from_crop(
     crop: Image.Image,
     gy1: int,
     gy2: int,
 ) -> tuple[int, int]:
     """Trim uniform solid white/black fade margins on an already cropped box."""
-    arr = np.asarray(crop, dtype=np.uint8)
-    if arr.size == 0 or arr.shape[0] < 8:
-        return gy1, gy2
-
-    row_mean = arr.mean(axis=(1, 2))
-    row_std = arr.std(axis=(1, 2))
-    is_solid_fade = (row_std < 8.0) & ((row_mean >= 242.0) | (row_mean <= 18.0))
-    non_fade = np.flatnonzero(~is_solid_fade)
-    if len(non_fade) == 0:
-        return gy1, gy2
-
-    ty1 = int(non_fade[0])
-    ty2 = int(non_fade[-1]) + 1
-    orig_h = gy2 - gy1
-    if (ty2 - ty1) < max(8, round(orig_h * 0.25)):
-        return gy1, gy2
+    _, ty1, ty2 = _trim_empty_vertical_gutters(crop)
     return gy1 + ty1, gy1 + ty2
 
 
@@ -706,13 +915,87 @@ def crop_and_prep(
             candidates, iou_threshold, containment_threshold
         )
         ordered = _sort_reading_order(deduped, mode)
-        for cand in ordered:
-            if mode == "manhwa":
-                cand["chunk_or_page"] = _owning_page(
-                    cand["global_xyxy"][1], cand["global_xyxy"][3], page_spans
+
+        # Prep each panel: edge shave -> auto-trim top/bottom empty gutters -> split double-panel gutters -> drop fillers
+        cleaned_entries: list[dict[str, Any]] = []
+        edge_shaved_count = 0
+        gutter_trimmed_count = 0
+        multi_panel_splits = 0
+        dropped_filler_panels: list[dict[str, Any]] = []
+        fallback_first: tuple[dict[str, Any], Image.Image, tuple[int, int, int, int]] | None = None
+
+        for idx_ord, cand in enumerate(ordered, start=1):
+            gx1, gy1, gx2, gy2 = cand["global_xyxy"]
+            raw_crop = reader.crop_global_box((gx1, gy1, gx2, gy2), cand["chunk"])
+            if fallback_first is None:
+                fallback_first = (cand, raw_crop.copy(), (gx1, gy1, gx2, gy2))
+
+            # Refinement #3: check >85% blank-void / flat-cloud filler on raw crop BEFORE trimming/splitting
+            raw_filler, raw_reason = _is_zero_value_filler_panel(raw_crop)
+            if raw_filler:
+                dropped_filler_panels.append(
+                    {
+                        "source_order": idx_ord,
+                        "bbox_px": [gx1, gy1, gx2, gy2],
+                        "reason": raw_reason,
+                    }
+                )
+                raw_crop.close()
+                continue
+
+            shaved_crop, dl, dr = _shave_horizontal_edges(raw_crop)
+            if shaved_crop is not raw_crop:
+                raw_crop.close()
+                edge_shaved_count += 1
+            sgx1, sgx2 = gx1 + dl, gx2 - dr
+
+            trimmed_crop, ty1, ty2 = _trim_empty_vertical_gutters(shaved_crop)
+            if trimmed_crop is not shaved_crop:
+                shaved_crop.close()
+                gutter_trimmed_count += 1
+            sgy1, sgy2 = gy1 + ty1, gy1 + ty2
+
+            sub_panels = _split_double_panel_crop(trimmed_crop)
+            if len(sub_panels) > 1:
+                multi_panel_splits += len(sub_panels) - 1
+                trimmed_crop.close()
+
+            for sub_img, ry1, ry2 in sub_panels:
+                f_gx1, f_gy1, f_gx2, f_gy2 = sgx1, sgy1 + ry1, sgx2, sgy1 + ry2
+                is_filler, filler_reason = _is_zero_value_filler_panel(sub_img)
+                if is_filler:
+                    dropped_filler_panels.append(
+                        {
+                            "source_order": idx_ord,
+                            "bbox_px": [f_gx1, f_gy1, f_gx2, f_gy2],
+                            "reason": filler_reason,
+                        }
+                    )
+                    sub_img.close()
+                    continue
+
+                own_page = (
+                    int(cand["chunk"]["page_number"])
+                    if mode == "manga"
+                    else _owning_page(f_gy1, f_gy2, page_spans)
+                )
+                cleaned_entries.append(
+                    {
+                        **cand,
+                        "global_xyxy": (f_gx1, f_gy1, f_gx2, f_gy2),
+                        "chunk_or_page": own_page,
+                        "_crop_img": sub_img,
+                    }
                 )
 
-        gutter_count = _dedup_and_attach_gutters(gutter_items, ordered, mode)
+        if not cleaned_entries and fallback_first is not None:
+            fb_cand, fb_img, fb_box = fallback_first
+            cleaned_entries.append({**fb_cand, "global_xyxy": fb_box, "_crop_img": fb_img})
+            dropped_filler_panels.clear()
+        elif fallback_first is not None:
+            fallback_first[1].close()
+
+        gutter_count = _dedup_and_attach_gutters(gutter_items, cleaned_entries, mode)
 
         panels_dir = work_dir / "panels"
         panels_dir.mkdir(parents=True, exist_ok=True)
@@ -726,9 +1009,9 @@ def crop_and_prep(
                 old.unlink()
 
         manifest_panels: list[dict[str, Any]] = []
-        for order_idx, cand in enumerate(ordered, start=1):
+        for order_idx, cand in enumerate(cleaned_entries, start=1):
             gx1, gy1, gx2, gy2 = cand["global_xyxy"]
-            panel_crop = reader.crop_global_box((gx1, gy1, gx2, gy2), cand["chunk"])
+            panel_crop = cand.pop("_crop_img")
 
             pid = f"p_{order_idx:04d}"
             raw_rel = f"panels/{pid}.png"
@@ -806,6 +1089,11 @@ def crop_and_prep(
     manifest["_stats"] = {
         "raw_candidates": len(candidates),
         "seam_merges": seam_merges,
+        "edge_shaved": edge_shaved_count,
+        "gutter_trimmed": gutter_trimmed_count,
+        "multi_panel_splits": multi_panel_splits,
+        "dropped_filler_count": len(dropped_filler_panels),
+        "dropped_filler_panels": dropped_filler_panels,
         "final_panels": len(manifest_panels),
         "gutter_texts_attached": gutter_count,
     }
