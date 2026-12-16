@@ -341,6 +341,13 @@ def cmd_package(args: argparse.Namespace) -> int:
         elif tl_data is not None and args.include_timeline:
             _add_bytes(tar, "timeline.json", json.dumps(tl_data, ensure_ascii=False, indent=2).encode("utf-8"))
         if args.voice_wav is not None and not voice_kernel:
+            from prepare_kaggle_voice_job import verify_wav_byte_integrity  # noqa: E402
+
+            try:
+                verify_wav_byte_integrity(args.voice_wav)
+            except Exception as exc:
+                print(f"ERROR: invalid --voice-wav ({exc})", file=sys.stderr)
+                return 1
             tar.add(args.voice_wav, arcname="voice.wav")
         for arcname, p_bytes, _ in encoded_panels:
             _add_bytes(tar, arcname, p_bytes)
