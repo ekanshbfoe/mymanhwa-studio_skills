@@ -229,6 +229,57 @@ def _test_qa_video_pass_and_fail(tmp: Path) -> None:
     assert not bad_ok
     assert any("black/corrupt" in f for f in bad_rep["failures"])
 
+    # Per-beat 300-3400 Hz speech-band dropout detection (b_0002 dead while b_0001/b_0003 normal)
+    import wave as _wave
+    import numpy as _np
+
+    tl3_path = _write_json(
+        tmp / "timeline3.json",
+        {
+            "schema_version": 1,
+            "chapter_number": 1,
+            "chapter_id": "ch_0001",
+            "fps": 30,
+            "total_duration_ms": 6000,
+            "bgm_segments": [],
+            "beats": [
+                {"beat_id": "b_0001", "start_ms": 0, "end_ms": 2000, "duration_s": 2.0, "audio_clip_path": "beats/b_0001.wav", "audio_duration_s": 1.75, "sfx_triggers": []},
+                {"beat_id": "b_0002", "start_ms": 2000, "end_ms": 4000, "duration_s": 2.0, "audio_clip_path": "beats/b_0002.wav", "audio_duration_s": 1.75, "sfx_triggers": []},
+                {"beat_id": "b_0003", "start_ms": 4000, "end_ms": 6000, "duration_s": 2.0, "audio_clip_path": "beats/b_0003.wav", "audio_duration_s": 1.75, "sfx_triggers": []},
+            ],
+        },
+    )
+    sr = 48000
+    t_seg = _np.arange(sr * 2, dtype=_np.float64) / sr
+    tone = (12000.0 * _np.sin(2.0 * _np.pi * 600.0 * t_seg)).astype("<i2")
+    silent = _np.zeros(sr * 2, dtype="<i2")
+    wav_drop = tmp / "voice_drop.wav"
+    with _wave.open(str(wav_drop), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(_np.concatenate([tone, silent, tone]).tobytes())
+
+    drop_mp4 = tmp / "dropout.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc=size=1920x1080:rate=30:duration=6",
+            "-i", str(wav_drop),
+            "-af", "loudnorm=I=-15:TP=-1:LRA=7",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k",
+            str(drop_mp4),
+        ],
+        check=True,
+    )
+    drop_ok, drop_rep = run_qa(drop_mp4, tl3_path, series_dir, tmp / "qa_drop", voice_wav_path=wav_drop)
+    assert not drop_ok, "Speech-band dropout on b_0002 must fail QA!"
+    assert any("speech_band dropout at b_0002" in f for f in drop_rep["failures"]), drop_rep["failures"]
+    assert any("dead beat in voice.wav at b_0002" in f for f in drop_rep["failures"]), drop_rep["failures"]
+    sb_gate = drop_rep["video_checks"]["speech_band_gate"]
+    assert len(sb_gate["dropout_beats"]) == 1 and sb_gate["dropout_beats"][0]["beat_id"] == "b_0002"
+
 
 def _test_compact_hook(tmp: Path) -> None:
     repo_root = SCRIPT_DIR.parent.parent.parent.parent
