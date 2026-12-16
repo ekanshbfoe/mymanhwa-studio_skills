@@ -184,6 +184,7 @@ SLACK_S = 0.6
 SILENT_DBFS = -45.0
 TRIM_DBFS = -60.0
 KEEP_S = 0.04
+ONSET_PAD_S = 0.025
 ATTEMPTS = 3
 PLAIN_ATTEMPTS = 2
 MAX_PAUSE_S = 3.5
@@ -195,15 +196,17 @@ SENTENCE_PAUSE_S = 0.35
 SENTENCE_BREAK_S = 0.6
 TIGHT_DBFS = -40.0
 _TIGHT_WINDOW_S = 0.01
-_FADE_S = 0.005
+_FADE_S = 0.018
 
 _CUE_RE = re.compile(r"\[[^\]]*\]|<\|[^|]*\|>")
 _LEADING_CUE_RE = re.compile(r"^\s*\[[^\]]*\]\s*")
 
-# Relaxed Hinglish Whisper safety-net thresholds (handles English loanwords + fantasy names)
-RELAXED_MIN_HEARD = 0.50
-RELAXED_MIN_HEARD_SHORT = 0.35
-RELAXED_MAX_EXTRA = 0.45
+# Calibrated Hinglish Whisper safety-net thresholds (derived from 406-beat Episode 1 scan)
+RELAXED_MIN_HEARD = 0.86
+RELAXED_MIN_HEARD_SHORT = 0.70
+RELAXED_MAX_EXTRA = 0.085
+RELAXED_MAX_EXTRA_SHORT = 0.15
+MAX_DUP_RATIO = 1.35
 _MIN_RUN = 3
 HEAR_MARGIN_S = 0.5
 
@@ -250,9 +253,15 @@ def trim_silence(pcm: np.ndarray, rate: int) -> tuple[np.ndarray, int, int]:
     loud = np.flatnonzero(np.abs(pcm.astype(np.int32)) > floor)
     if len(loud) == 0:
         return pcm, 0, 0
-    keep = int(KEEP_S * rate)
-    start, end = max(0, loud[0] - keep), min(len(pcm), loud[-1] + 1 + keep)
-    return pcm[start:end], int(start), int(len(pcm) - end)
+    onset_pad = int(round(ONSET_PAD_S * rate))
+    keep = max(int(KEEP_S * rate), onset_pad)
+    start, end = max(0, int(loud[0]) - keep), min(len(pcm), int(loud[-1]) + 1 + keep)
+    sliced = pcm[start:end]
+    # Preserve >=25ms pre-onset headroom even if raw TTS starts speaking immediately at sample 0
+    if int(loud[0]) < onset_pad and len(sliced) > 0:
+        need = onset_pad - int(loud[0])
+        sliced = np.concatenate([np.zeros(need, dtype=pcm.dtype), sliced])
+    return sliced, int(start), int(len(pcm) - end)
 
 
 def longest_pause(pcm: np.ndarray, rate: int) -> float:
@@ -411,12 +420,26 @@ def _select_densest_word_span(used: list[int], words: list[list], matched_chars_
 
 
 def hearing_match(text: str, words: list[list]) -> dict:
-    want = "".join(skeleton(w) for w in spoken_words(text))
+    want_words = spoken_words(text)
+    want = "".join(skeleton(w) for w in want_words)
     pieces = [skeleton(str(w[2])) for w in words]
     owner = [i for i, piece in enumerate(pieces) for _ in piece]
     got = "".join(pieces)
+    got_word_count = sum(1 for p in pieces if p)
+    char_ratio = (len(got) / len(want)) if want else 0.0
+    word_ratio = (got_word_count / len(want_words)) if len(want_words) >= 4 else 0.0
+    dup_ratio = round(max(char_ratio, word_ratio), 3)
+    dup_cap = MAX_DUP_RATIO if len(want_words) >= 3 else 1.50
+    double_speech = bool(want and len(want) >= 10 and dup_ratio > dup_cap)
     if not want or not got:
-        return {"heard": 0.0, "extra": 1.0 if got else 0.0, "start": None, "end": None}
+        return {
+            "heard": 0.0,
+            "extra": 1.0 if got else 0.0,
+            "start": None,
+            "end": None,
+            "dup_ratio": dup_ratio,
+            "double_speech": double_speech,
+        }
     runs = [b for b in SequenceMatcher(None, want, got, autojunk=False).get_matching_blocks() if b.size >= _MIN_RUN]
     matched_chars_by_word: dict[int, int] = {}
     for b in runs:
@@ -425,7 +448,14 @@ def hearing_match(text: str, words: list[list]) -> dict:
             matched_chars_by_word[w_idx] = matched_chars_by_word.get(w_idx, 0) + 1
     used_all = sorted(matched_chars_by_word)
     if not used_all:
-        return {"heard": 0.0, "extra": 1.0, "start": None, "end": None}
+        return {
+            "heard": 0.0,
+            "extra": 1.0,
+            "start": None,
+            "end": None,
+            "dup_ratio": dup_ratio,
+            "double_speech": double_speech,
+        }
     used = _select_densest_word_span(used_all, words, matched_chars_by_word)
     first, last = used[0], used[-1]
     inside = "".join(pieces[first : last + 1])
@@ -438,6 +468,8 @@ def hearing_match(text: str, words: list[list]) -> dict:
         "first_idx": first,
         "last_idx": last,
         "leading_unmatched": first,
+        "dup_ratio": dup_ratio,
+        "double_speech": double_speech,
     }
 
 
@@ -588,11 +620,15 @@ def trim_sanity_problem(text: str, kept_pcm: np.ndarray, rate: int, prefix_cut_s
 def relaxed_heard_problem(text: str, match: dict) -> str | None:
     if match["start"] is None:
         return "whisper heard no speech matching line"
-    min_heard = RELAXED_MIN_HEARD_SHORT if len(spoken_words(text)) <= 5 else RELAXED_MIN_HEARD
+    is_short = len(spoken_words(text)) <= 5
+    min_heard = RELAXED_MIN_HEARD_SHORT if is_short else RELAXED_MIN_HEARD
+    max_extra = RELAXED_MAX_EXTRA_SHORT if is_short else RELAXED_MAX_EXTRA
     if match["heard"] < min_heard:
         return f"low Hinglish coverage ({match['heard']:.0%} < {min_heard:.0%})"
-    if match["extra"] > RELAXED_MAX_EXTRA:
-        return f"hallucination/extra speech ({match['extra']:.0%} > {RELAXED_MAX_EXTRA:.0%})"
+    if match["extra"] > max_extra:
+        return f"hallucination/extra speech ({match['extra']:.0%} > {max_extra:.1%})"
+    if match.get("double_speech"):
+        return f"double-speech repeat ({match.get('dup_ratio', 0.0):.2f}x > {MAX_DUP_RATIO:.2f}x)"
     return None
 
 
@@ -624,6 +660,8 @@ def cut_to_line(
         start = _quietest(pcm, rate, max(0.0, match["start"] - 0.12), match["start"])
     else:
         start = 0
+    if start > 0:
+        start = max(0, start - int(round(ONSET_PAD_S * rate)))
     end = _quietest(pcm, rate, match["end"], match["end"] + HEAR_MARGIN_S) if match["end"] < seconds - HEAR_MARGIN_S else len(pcm)
     if start == 0 and end == len(pcm):
         return pcm, 0.0
@@ -1164,6 +1202,8 @@ async def synthesize_beat(
             prob_asr is None,
             prob_sanity is None,
             match["heard"],
+            -match["extra"],
+            -abs(float(match.get("dup_ratio", 1.0)) - 1.0),
             -distance_to_expected(plain_fallback, trimmed, rate),
         )
         candidate = {
