@@ -11,6 +11,7 @@ Matches Phase 1 rules in:
 from __future__ import annotations
 
 import json
+import math
 import re
 from enum import Enum
 from functools import lru_cache
@@ -32,6 +33,7 @@ HOLD_PUSH_PER_SECOND = 0.03
 MIN_BEAT_SECONDS = 1.5
 POST_PADDING_SECONDS = 0.12
 MAX_TRANSITION_SECONDS = 0.30
+MIN_PANEL_WEIGHT = 0.05
 
 IMPACT_CAPS = {
     "shake_intensity": 10.0,
@@ -478,11 +480,50 @@ class SfxCueSpec(BaseModel):
         return v
 
 
+def normalize_panel_weights(
+    panel_weights: list[float] | None,
+    panel_count: int,
+    min_weight: float = MIN_PANEL_WEIGHT,
+) -> list[float] | None:
+    """Validate and normalize positive `panel_weights` to sum 1.0 (rejecting tiny sliver weights)."""
+    if panel_weights is None:
+        return None
+    if len(panel_weights) != panel_count:
+        raise ValueError(
+            f"panel_weights length ({len(panel_weights)}) must match panel_ids length ({panel_count})"
+        )
+    cleaned: list[float] = []
+    for i, val in enumerate(panel_weights):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"panel_weights[{i}] must be a positive number, got {val!r}")
+        fval = float(val)
+        if not math.isfinite(fval) or fval <= 0.0:
+            raise ValueError(f"panel_weights[{i}] must be finite and > 0, got {val!r}")
+        cleaned.append(fval)
+
+    total = sum(cleaned)
+    norm = [w / total for w in cleaned]
+    if panel_count >= 2:
+        smallest = min(norm)
+        if smallest + 1e-9 < min_weight:
+            raise ValueError(
+                f"panel_weights normalized weight {smallest:.4f} is below minimum {min_weight:.2f} "
+                "(ultra-tiny sliver weights are not allowed)"
+            )
+    rounded = [round(w, 6) for w in norm]
+    if rounded:
+        max_idx = max(range(len(rounded)), key=lambda k: rounded[k])
+        diff = round(1.0 - sum(rounded), 6)
+        rounded[max_idx] = round(rounded[max_idx] + diff, 6)
+    return rounded
+
+
 class StoryboardBeat(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     beat_id: str = Field(..., pattern=r"^[bl]_\d{4}$")
     panel_ids: list[str] = Field(..., min_length=1, max_length=3)
+    panel_weights: list[float] | None = None
     narration: str = Field(..., min_length=1, max_length=2500)
     emotion: Emotion
     voice: VoiceDirection = Field(default_factory=VoiceDirection)
@@ -523,6 +564,8 @@ class StoryboardBeat(BaseModel):
         count = len(self.panel_ids)
         if is_multi and count < 2:
             raise ValueError(f"multi-panel preset {self.preset.name!r} requires 2-3 panels, got {count}")
+        if self.panel_weights is not None:
+            self.panel_weights = normalize_panel_weights(self.panel_weights, count)
         return self
 
 
@@ -539,10 +582,22 @@ class StoryboardDoc(BaseModel):
     @model_validator(mode="after")
     def check_unique_beats(self) -> "StoryboardDoc":
         seen: set[str] = set()
+        seen_panels: set[str] = set()
+        prev_idx = 0
         for b in self.beats:
             if b.beat_id in seen:
                 raise ValueError(f"duplicate beat_id {b.beat_id}")
             seen.add(b.beat_id)
+            for pid in b.panel_ids:
+                if pid in seen_panels:
+                    raise ValueError(f"duplicate panel_id {pid!r} across beats (first seen before {b.beat_id})")
+                seen_panels.add(pid)
+                idx = int(pid.split("_")[1])
+                if idx <= prev_idx:
+                    raise ValueError(
+                        f"non-monotonic panel order at {b.beat_id}: {pid} after p_{prev_idx:04d}"
+                    )
+                prev_idx = idx
         return self
 
 
