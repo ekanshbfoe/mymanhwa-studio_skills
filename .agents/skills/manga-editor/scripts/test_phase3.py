@@ -99,36 +99,41 @@ def test_manhwa_seam_union_gutters_and_curation(tmp: Path) -> None:
     #     OR chunk 2 starts at y=10 (global 610..1440) so seam union must merge [600..1095] + [700..1440] -> [600..1440]!
     # - Panel C: [1560..1940] in chunk 3
     # - Gutter texts with an overlap duplicate between chunk 1 and chunk 2!
+    c1, c2, c3 = chunks_meta["chunks"]
+    c1_y0, c1_h = int(c1["y_offset"]), int(c1["height"])
+    c2_y0, c2_h = int(c2["y_offset"]), int(c2["height"])
+    c3_y0, c3_h = int(c3["y_offset"]), int(c3["height"])
+
     detections = {
         "chunks": [
             {
                 "chunk_id": "chunk_0001",
                 "panels": [
-                    [45, 62, 400, 938],   # Panel A
-                    [545, 62, 995, 938],  # Panel B upper half (edge clipped at bottom of chunk 1 -> global 600..1095)
+                    [round((50 - c1_y0) / c1_h * 1000), 62, round((440 - c1_y0) / c1_h * 1000), 938],   # Panel A
+                    [round((600 - c1_y0) / c1_h * 1000), 62, round((1095 - c1_y0) / c1_h * 1000), 938], # Panel B upper half (edge clipped)
                 ],
                 "gutter_texts": [
-                    {"y_center": 480, "text": "SOMEONE ONCE SAID THIS."},
+                    {"y_center": round((528 - c1_y0) / c1_h * 1000), "text": "SOMEONE ONCE SAID THIS."},
                 ],
             },
             {
                 "chunk_id": "chunk_0002",
                 "panels": [
-                    [91, 62, 764, 938],   # Panel B lower extension (global 700..1440 -> >25% overlap, extends 345px below!)
+                    [round((700 - c2_y0) / c2_h * 1000), 62, round((1440 - c2_y0) / c2_h * 1000), 938], # Panel B lower extension -> global 700..1440
                 ],
                 "gutter_texts": [
                     {"y_center": 10, "text": "Someone once said this."},  # Duplicate in overlap zone
-                    {"y_center": 850, "text": "THOSE WHO ARE WEAK."},
+                    {"y_center": round((1480 - c2_y0) / c2_h * 1000), "text": "THOSE WHO ARE WEAK."},
                 ],
             },
             {
                 "chunk_id": "chunk_0003",
                 "panels": [
-                    [600, 62, 945, 938],  # Panel C (global 1560..1940)
+                    [round((1560 - c3_y0) / c3_h * 1000), 62, round((1940 - c3_y0) / c3_h * 1000), 938], # Panel C (global 1560..1940)
                 ],
                 "gutter_texts": [
-                    {"y_center": 560, "text": "THOSE WHO ARE WEAK."},  # Duplicate in overlap zone
-                    {"y_center": 970, "text": "AND SO THE HUNT BEGINS."},
+                    {"y_center": round((1480 - c3_y0) / c3_h * 1000), "text": "THOSE WHO ARE WEAK."}, # Duplicate in overlap zone
+                    {"y_center": round((1967 - c3_y0) / c3_h * 1000), "text": "AND SO THE HUNT BEGINS."},
                 ],
             },
         ]
@@ -223,6 +228,10 @@ def test_manga_reading_order(tmp: Path) -> None:
     doc = fitz.open()
     page = doc.new_page(width=400, height=500)
     page.draw_rect(fitz.Rect(20, 20, 380, 480), color=(0, 0, 0))
+    # Populate the 3 panel regions with real panel artwork so content-floor keeps them
+    page.draw_rect(fitz.Rect(210, 30, 375, 220), color=(0, 0, 0), fill=(0.25, 0.45, 0.75))
+    page.draw_rect(fitz.Rect(25, 30, 180, 220), color=(0, 0, 0), fill=(0.75, 0.35, 0.35))
+    page.draw_rect(fitz.Rect(40, 260, 360, 455), color=(0, 0, 0), fill=(0.30, 0.65, 0.45))
     doc.save(pdf_path)
     doc.close()
 
@@ -426,6 +435,122 @@ def test_global_horizontal_white_margin_autotrim(tmp: Path) -> None:
             assert im.width == 800
 
 
+def test_visual_hygiene_6_fixes_ingest_and_crop(tmp: Path) -> None:
+    """Verify Fix #1 (white/black gutter trim), Fix #2 (gutter-snapped chunking + double-panel split), Fix #5 (edge shave), Fix #6 (filler drop)."""
+    import numpy as np
+    from PIL import ImageDraw
+
+    sys.path.insert(0, str(SCRIPTS_DIR))
+    import crop_and_prep_16x9  # noqa: E402
+    import stitch_and_chunk  # noqa: E402
+
+    # 1. Fix #2 (part 1): Gutter-aware chunk splitting avoids slicing through a face band
+    strip = Image.new("RGB", (400, 3000), (255, 255, 255))
+    sdraw = ImageDraw.Draw(strip)
+    # Face/artwork block spanning y=850..1380 (nominal chunk_height=1200 would cut through y=1200!)
+    sdraw.rectangle((40, 850, 360, 1380), fill=(180, 120, 90), outline=(20, 20, 20), width=3)
+    sdraw.ellipse((140, 960, 260, 1280), fill=(240, 200, 175))
+    # Lower block spanning y=1600..2800
+    sdraw.rectangle((40, 1600, 360, 2800), fill=(60, 90, 140), outline=(20, 20, 20), width=3)
+    windows, stats = stitch_and_chunk._compute_gutter_aware_chunk_windows(strip, chunk_height=1200, overlap=300)
+    assert stats["snapped_cuts"] >= 1, f"Expected gutter-snapped cut, got {stats}"
+    for w0, w1 in windows:
+        # Neither start nor end may slice inside [855..1375] face/artwork block
+        assert not (855 < w0 < 1375), f"Chunk start {w0} sliced through face block!"
+        assert not (855 < w1 < 1375), f"Chunk end {w1} sliced through face block!"
+
+    # 2. Fix #1 + #5: Trim both white AND black top/bottom gutters + stray <=6px border sliver + 4px left/right hairline shave
+    dark_panel = Image.new("RGB", (400, 500), (10, 12, 16))
+    # Add 2px bright white PDF hairline edges on left & right + stray 3px top dark border above 35px white gutter + 140px black top gutter
+    ddraw = ImageDraw.Draw(dark_panel)
+    ddraw.rectangle((0, 0, 399, 2), fill=(20, 20, 20))
+    ddraw.rectangle((0, 3, 399, 38), fill=(255, 255, 255))
+    ddraw.rectangle((0, 39, 399, 175), fill=(8, 8, 8))
+    # Actual rich character artwork at y=180..390
+    ddraw.rectangle((30, 180, 370, 390), fill=(45, 75, 130), outline=(210, 190, 140), width=4)
+    ddraw.ellipse((130, 210, 270, 350), fill=(235, 190, 155))
+    # 110px black bottom gutter
+    ddraw.rectangle((0, 391, 399, 499), fill=(5, 5, 5))
+    # 2px white hairlines along full height
+    ddraw.rectangle((0, 0, 1, 499), fill=(252, 252, 252))
+    ddraw.rectangle((398, 0, 399, 499), fill=(252, 252, 252))
+
+    shaved, dl, dr = crop_and_prep_16x9._shave_horizontal_edges(dark_panel)
+    assert dl >= 4 and dr >= 4
+    s_arr = np.asarray(shaved)
+    assert s_arr[:, 0].mean() < 80 and s_arr[:, -1].mean() < 80, "Outer white PDF hairline must be shaved cleanly"
+    trimmed, ty1, ty2 = crop_and_prep_16x9._trim_empty_vertical_gutters(shaved)
+    assert ty1 >= 175 and ty2 <= 395, f"Expected top/bottom white+black gutters trimmed, got {(ty1, ty2)}"
+
+    # 3. Fix #2 (part 2): Substantial double-panel split (>=12% & >=120px gutter, >=450px sub-panels)
+    # AND cohesive multi-bar montage (<450px bar or thin gutter) stays whole as 1 panel
+    dbl = Image.new("RGB", (600, 1400), (10, 10, 12))
+    dbld = ImageDraw.Draw(dbl)
+    dbld.rectangle((20, 10, 580, 560), fill=(190, 110, 80))      # 550px >= 450px
+    # Solid black gutter 561..779 (219px >= max(120, 12% of 1400 = 168px))
+    dbld.rectangle((20, 780, 580, 1380), fill=(70, 140, 210))    # 600px >= 450px
+    splits = crop_and_prep_16x9._split_double_panel_crop(dbl)
+    assert len(splits) == 2, f"Expected substantial double panel split into 2, got {len(splits)}"
+    assert splits[0][2] <= 565 and splits[1][1] >= 775
+
+    montage = Image.new("RGB", (600, 1400), (10, 10, 12))
+    mdraw = ImageDraw.Draw(montage)
+    mdraw.rectangle((20, 10, 580, 380), fill=(40, 110, 165))      # 370px SFX rain bar (<450px -> keep cohesive!)
+    mdraw.rectangle((20, 560, 580, 1380), fill=(50, 135, 190))    # 820px trees/rain below 180px black bar
+    m_splits = crop_and_prep_16x9._split_double_panel_crop(montage)
+    assert len(m_splits) == 1, f"Cohesive multi-bar montage (<450px strip) must stay 1 panel, got {len(m_splits)}"
+
+    # 4. Fix #6: Void filler + flat grey cloud filler drop + colorful night sky preserve + raw pre-trim filler drop
+    blank_filler = Image.new("RGB", (400, 400), (255, 255, 255))
+    ImageDraw.Draw(blank_filler).text((160, 200), "......???", fill=(20, 20, 20))
+    is_f, reason = crop_and_prep_16x9._is_zero_value_filler_panel(blank_filler)
+    assert is_f, f"Empty void filler should be flagged: {reason}"
+
+    from PIL import ImageFilter
+    flat_cloud = Image.new("RGB", (1800, 600), (245, 245, 245))
+    cdraw = ImageDraw.Draw(flat_cloud)
+    # Soft pale grey cloud gradients (low chroma ~0, edge < 0.75%, white ~65%)
+    cdraw.ellipse((140, 140, 680, 420), fill=(218, 218, 218))
+    cdraw.ellipse((900, 130, 1480, 440), fill=(224, 224, 224))
+    flat_cloud = flat_cloud.filter(ImageFilter.GaussianBlur(radius=14))
+    cdraw = ImageDraw.Draw(flat_cloud)
+    cdraw.rectangle((10, 10, 1790, 590), outline=(40, 40, 40), width=2)
+    is_cf, cf_reason = crop_and_prep_16x9._is_zero_value_filler_panel(flat_cloud)
+    assert is_cf, f"Flat low-detail grey cloud box should be dropped: {cf_reason}"
+
+    night_moon = Image.new("RGB", (800, 400), (22, 54, 128))
+    ImageDraw.Draw(night_moon).ellipse((90, 70, 210, 190), fill=(248, 248, 252))
+    is_nm, nm_reason = crop_and_prep_16x9._is_zero_value_filler_panel(night_moon)
+    assert not is_nm, f"Colorful night moon sky must NOT be dropped: {nm_reason}"
+
+    real_art = Image.new("RGB", (400, 400), (255, 255, 255))
+    rdraw = ImageDraw.Draw(real_art)
+    # Dramatic dark silhouette spanning center (~18% ink)
+    rdraw.ellipse((110, 80, 290, 320), fill=(25, 28, 38))
+    rdraw.rectangle((140, 220, 260, 380), fill=(35, 40, 55))
+    is_art_f, _ = crop_and_prep_16x9._is_zero_value_filler_panel(real_art)
+    assert not is_art_f, "Real dramatic minimal artwork must NOT be dropped!"
+
+    # 5. Refinement #3 end-to-end: pre-trim filler check drops 95%+ blank box with tiny sliver before trim can rescue it
+    pre_dir = tmp / "pre_trim_filler"
+    (pre_dir / "pages").mkdir(parents=True, exist_ok=True)
+    pg = Image.new("RGB", (800, 1200), (255, 255, 255))
+    pdraw = ImageDraw.Draw(pg)
+    pdraw.rectangle((40, 40, 760, 420), fill=(50, 100, 170))        # Real Panel 1
+    pdraw.text((340, 820), "......???", fill=(20, 20, 20))          # Filler box y=480..1180 (>95% white!)
+    pdraw.rectangle((360, 1080, 420, 1140), fill=(40, 40, 45))      # Tiny chibi feet sliver inside huge white void
+    pg.save(pre_dir / "pages" / "page_0001.png")
+    (pre_dir / "pages_meta.json").write_text(json.dumps({
+        "schema_version": 1, "source_pdf": "pre.pdf", "page_count": 1, "dpi": 144,
+        "pages": [{"page_number": 1, "image_path": "pages/page_0001.png", "width": 800, "height": 1200}],
+    }), encoding="utf-8")
+    stitch_and_chunk.stitch_and_chunk(pre_dir, mode="manhwa", chunk_height=1200, overlap=200)
+    pre_det = pre_dir / "det.json"
+    pre_det.write_text(json.dumps({"chunks": [{"chunk_id": "chunk_0001", "panels": [[30, 50, 355, 950], [400, 50, 990, 950]], "gutter_texts": []}]}), encoding="utf-8")
+    pre_man = crop_and_prep_16x9.crop_and_prep(pre_dir, pre_det, chapter_number=1, series_slug="pre-test")
+    assert len(pre_man["panels"]) == 1 and pre_man["_stats"]["dropped_filler_count"] == 1, f"Expected pre-trim filler dropped, got {pre_man['_stats']}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="test_phase3.py",
@@ -441,9 +566,11 @@ def main() -> int:
         test_blank_chunk_filter_and_keep_full_chunks(tmp)
         test_gutter_coordinate_normalization_and_validation(tmp)
         test_global_horizontal_white_margin_autotrim(tmp)
+        test_visual_hygiene_6_fixes_ingest_and_crop(tmp)
 
     print(
         "ALL PHASE 3 TESTS PASSED: --help, global horizontal white-margin auto-trim, "
+        "gutter-snapped chunking, double-panel split, edge shave, blank filler drop, "
         "seam overlap union, gutter-text dedup/attach, y/bbox gutter normalization, "
         "4x4 contact sheets, blank-chunk filter + zero-temp-PNG, curation text preservation, and manga RTL."
     )

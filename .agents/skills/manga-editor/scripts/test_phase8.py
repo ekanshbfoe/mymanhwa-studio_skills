@@ -87,18 +87,27 @@ def _probe_stream_info(ffprobe: str, mp4_path: Path) -> dict:
 
 
 def _test_watermark_placement() -> None:
-    base = Image.new("RGB", (1920, 1080), (16, 20, 30))
     wm = phase5b_render_cpu._load_watermark(Path("."))
     assert wm is not None and wm.mode == "RGBA"
-    marked = phase5b_render_cpu._apply_top_right_watermark(base, wm)
-    b_arr = np.asarray(base, dtype=np.int16)
-    m_arr = np.asarray(marked, dtype=np.int16)
-    # Top-right corner must show watermark delta, while center & bottom-right stay untouched
+
+    # Dark background legibility
+    base_dark = Image.new("RGB", (1920, 1080), (16, 20, 30))
+    marked_dark = phase5b_render_cpu._apply_top_right_watermark(base_dark, wm)
+    b_arr = np.asarray(base_dark, dtype=np.int16)
+    m_arr = np.asarray(marked_dark, dtype=np.int16)
     top_right_diff = float(np.abs(m_arr[20:130, 1780:1900] - b_arr[20:130, 1780:1900]).max())
     center_diff = float(np.abs(m_arr[300:780, 600:1320] - b_arr[300:780, 600:1320]).max())
     bot_right_diff = float(np.abs(m_arr[900:1080, 1600:1920] - b_arr[900:1080, 1600:1920]).max())
-    assert top_right_diff > 25.0, f"Top-right watermark invisible: diff={top_right_diff}"
+    assert top_right_diff > 150.0, f"Top-right watermark too faint on dark bg: diff={top_right_diff}"
     assert center_diff == 0.0 and bot_right_diff == 0.0
+
+    # Pure white background legibility (Fix #4: dark outer stroke/shadow behind white glyph)
+    base_white = Image.new("RGB", (1920, 1080), (255, 255, 255))
+    marked_white = phase5b_render_cpu._apply_top_right_watermark(base_white, wm)
+    w_arr = np.asarray(base_white, dtype=np.int16)
+    mw_arr = np.asarray(marked_white, dtype=np.int16)
+    white_diff = float(np.abs(mw_arr[20:130, 1780:1900] - w_arr[20:130, 1780:1900]).max())
+    assert white_diff > 120.0, f"Top-right watermark invisible on pure white bg: diff={white_diff}"
 
 
 def _test_romcom_genre_adaptation() -> None:
@@ -795,6 +804,46 @@ def _test_visual_pacing_v3(tmp: Path) -> None:
     ImageDraw.Draw(img_b).rectangle((400, 200, 420, 880), fill=(250, 250, 250))
     slid_mid = phase5b_render_cpu._blend_transition(img_a, img_b, "slide", 0.5)
     assert np.asarray(slid_mid).max() < 250, "Mid-slide whip-pan should horizontally blur crisp high-contrast edge"
+
+    # 6. Fix #3 + #1: Portrait/square panel dead-center lock (+/-2px) even under extreme pan or off-center focus
+    bright_port = Image.new("RGB", (600, 900), (245, 220, 140))
+    ImageDraw.Draw(bright_port).rectangle((60, 60, 540, 840), fill=(210, 90, 60))
+    bright_port.save(v3_dir / "panels" / "p_port.png")
+    panels_by_id["p_port"] = {"width": 600, "height": 900, "image_path": "panels/p_port.png"}
+
+    dark_bd = Image.new("RGB", (phase5b_render_cpu.CANVAS_W, phase5b_render_cpu.CANVAS_H), (11, 11, 16))
+    for bad_preset in (
+        {"name": "pan", "params": {"direction": "down", "distance": 0.35}},
+        {"name": "zoom", "params": {"from": 1.0, "to": 1.15, "focus": [0.5, 0.8]}},
+        {"name": "hold", "params": {}},
+    ):
+        beat_p = {"beat_id": "b_port", "panel_ids": ["p_port"], "emotion": "calm", "preset": bad_preset}
+        _, sp_p = phase5b_render_cpu._prepare_beat_assets(beat_p, panels_by_id, v3_dir)
+        dw, dh = sp_p[0]["draw_w"], sp_p[0]["draw_h"]
+        expected_x0 = (phase5b_render_cpu.CANVAS_W - dw) // 2
+        expected_y0 = (phase5b_render_cpu.CANVAS_H - dh) // 2
+        for t_probe in (0.0, 3.0, 6.2):
+            frame = phase5b_render_cpu._render_single_beat_frame(dark_bd, sp_p, bad_preset, t_probe, 7.0, "none", t_probe)
+            f_arr = np.asarray(frame)
+            # Bright orange/peach foreground panel pixels (luma > 100) must stay tightly locked inside dead-center box
+            fg_mask = f_arr.mean(axis=2) > 95
+            ys, xs = np.where(fg_mask)
+            assert abs(int(xs.min()) - expected_x0) <= 2 and abs(int(xs.max()) - (expected_x0 + dw - 1)) <= 2, (
+                f"Portrait panel X shifted off dead-center on {bad_preset}: ({xs.min()}, {xs.max()}) vs ({expected_x0}, {expected_x0 + dw - 1})"
+            )
+            assert abs(int(ys.min()) - expected_y0) <= 2 and abs(int(ys.max()) - (expected_y0 + dh - 1)) <= 2, (
+                f"Portrait panel Y shifted off dead-center on {bad_preset}: ({ys.min()}, {ys.max()}) vs ({expected_y0}, {expected_y0 + dh - 1})"
+            )
+
+    # 7. Fix #1 + #5 render-time fallback: Black + white empty gutters + bright white side hairlines trimmed
+    raw_black_pad = Image.new("RGB", (400, 500), (6, 6, 8))
+    ImageDraw.Draw(raw_black_pad).rectangle((20, 190, 380, 360), fill=(90, 140, 210))
+    ImageDraw.Draw(raw_black_pad).rectangle((0, 0, 2, 499), fill=(252, 252, 252))
+    ImageDraw.Draw(raw_black_pad).rectangle((397, 0, 399, 499), fill=(252, 252, 252))
+    trimmed_r = phase5b_render_cpu._trim_white_gutter_overhang(raw_black_pad)
+    tr_arr = np.asarray(trimmed_r)
+    assert 160 <= trimmed_r.height <= 190, f"Render-time black gutter trim failed: h={trimmed_r.height}"
+    assert tr_arr[:, 0].mean() < 80 and tr_arr[:, -1].mean() < 80, "Render-time hairline trim failed"
 
 
 def main() -> int:
