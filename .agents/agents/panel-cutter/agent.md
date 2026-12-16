@@ -54,15 +54,17 @@ If no pages should be dropped, return `{"dropped_pages": [], "reasons": {}}`.
    - If a speech bubble or narration box sits **inside or tightly attached to an artwork panel**, keep it inside that artwork panel's single bounding box in `"panels"` (you do not need to duplicate in-panel dialogue into `gutter_texts` unless it floats outside the art in a gutter).
 2. **KEEP Styled System/HUD Windows & Ornate Lore/Title Cards in `"panels"`**:
    - **DO** box styled RPG System status windows (blue/glowing UI panels, quest alerts, stat sheets) and ornate/decorated chapter title cards or framed lore banners in `"panels"`.
-3. **KEEP Tall Vertical Splashes Unbroken**:
+3. **SPLIT Distinct Panels Separated by Thick Gutters (Never Merge Double Panels)**:
+   - If two distinct panels are separated by a horizontal white or black gutter band (even `25–40 px`), output **two separate bounding boxes**—never one combined box spanning both panels across a thick gutter.
+4. **KEEP Tall Vertical Splashes Unbroken**:
    - **NEVER** split a single continuous vertical splash, landscape shot, energy beam, or character reveal into multiple horizontal slices. Emit **one tall bounding box** covering the entire continuous artwork.
-4. **Preserve Artwork Bubbles, SFX & Faces**:
+5. **Preserve Artwork Bubbles, SFX & Faces**:
    - Expand `"panels"` boxes slightly so speech bubbles, stylized Korean/Japanese SFX, heads, eyes, and weapons inside artwork panels are never clipped.
-5. **Skip Near-Blank Transition Frames & Tiny Slivers**:
-   - Do **not** box mostly-empty white/black fade frames (`>75%` solid white/black void with only a thin border edge peeking at the bottom), tiny narrow slivers (`< 5%` height), or stray small gutter SFX fragments.
-6. **Chunk Seams & Overlap Zones**:
-   - Adjacent chunks overlap by `1200 px`. A panel cut at the top (`y_min <= 15`) or bottom (`y_max >= 985`) of a chunk may still be reported cleanly; our seam-aware overlap union merges/deduplicates them automatically.
-7. **Reading Order**:
+6. **Skip Zero-Value Empty Fillers, Blank Transitions & Tiny Slivers**:
+   - Do **not** box mostly-empty white/black fade frames (`>85%` blank white/black void with minimal artwork detail or only a stray border edge/cloud/dot), tiny narrow slivers (`< 5%` height), or stray small gutter SFX fragments.
+7. **Chunk Seams & Overlap Zones**:
+   - Adjacent chunks overlap by `1200 px` (snapped to clean empty horizontal gutters). A panel cut at the top (`y_min <= 15`) or bottom (`y_max >= 985`) of a chunk may still be reported cleanly; our seam-aware overlap union merges/deduplicates them automatically.
+8. **Reading Order**:
    - `manhwa`: Top-to-bottom (`y_min` ascending).
    - `manga`: Right-to-left within each horizontal row, top-to-bottom across rows.
 
@@ -92,8 +94,9 @@ If no pages should be dropped, return `{"dropped_pages": [], "reasons": {}}`.
 
 **Task**: Scan all cells visually and flag ONLY obvious defective panels to drop:
 1. **Redundant seam duplicates**: An upper-clipped or partial duplicate sitting right next to a full, complete version of the exact same drawing (e.g. `p_0101` showing just the head/top fade of `p_0102`). Drop the partial/redundant one and set `"transfer_text_to"` to the surviving full panel ID.
-2. **Near-blank transition frames**: Frames that are `>75%` solid white or solid black fade with only a clipped edge/SFX sliver.
-3. **Standalone plain text-only boxes**: Any plain white/black narration box that slipped through without artwork.
+2. **Zero-value empty fillers & blank transition slivers**: Frames that are `>85%` blank white or solid black void with minimal artwork detail (empty cloud/fade spacers, stray border slivers, or lone ellipsis dots with no characters/story), or clipped tiny eye/edge fragments.
+3. **Double-panel crops with thick middle gutter**: Flag obvious unsplit double panels or redundant overlaps cleanly.
+4. **Standalone plain text-only boxes**: Any plain white/black narration box that slipped through without artwork.
 
 **Do NOT drop** genuine distinct panels, close-ups, reaction shots, styled RPG System/HUD windows, or ornate chapter title cards.
 

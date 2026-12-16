@@ -68,10 +68,10 @@ New series: `python .agents/skills/manga-editor/scripts/init_series.py --slug <s
 
 ### Step 2: Stitch, Detect, Seam-Union & Curate Panels
 
-1. Stitch kept pages (`manhwa` heals page breaks; `--mode manga` for RTL), automatically skip `>98.5%` blank spacer chunks with zero text/art, and write `chunks_preview/*.jpg` + `chunks_meta.json` (pass `--keep-full-chunks` only for debugging):
+1. Stitch kept pages (`manhwa` heals page breaks and snaps chunk boundaries to clean uniform horizontal gutters; `--mode manga` for RTL), automatically skip `>98.5%` blank spacer chunks with zero text/art, and write `chunks_preview/*.jpg` + `chunks_meta.json` (pass `--keep-full-chunks` only for debugging):
    `python .agents/skills/manga-editor/scripts/stitch_and_chunk.py --work-dir "<work_dir>" --mode manhwa --dropped-pages "<1,14>"`
 2. Fan out `@panel-cutter` in **Panel Detection Mode** (`5–6` `720px` preview chunks per subagent; never exceeding `6–8` dense chunks per call) on `chunks_preview/chunk_*.jpg` returning `panels` + verbatim `gutter_texts`; merge into `detections.json`.
-3. Crop raw panels (`panels/p_NNNN.png`) directly in memory from kept source pages:
+3. Crop raw panels (`panels/p_NNNN.png`) directly in memory from kept source pages (shaving 3–4px left/right PDF edges, auto-trimming white/black empty top/bottom gutters, splitting thick double-panel horizontal gutters, and auto-dropping `>85%` blank empty filler slivers):
    `python .agents/skills/manga-editor/scripts/crop_and_prep_16x9.py --work-dir "<work_dir>" --detections "<work_dir>/detections.json" --chapter-number <N> --series-slug "<slug>"`
 4. Build 4x4 curation sheets (`--preset curate`), curate via `@panel-cutter`, save `curation.json`, and run `apply_curation.py --work-dir "<work_dir>" --curation "<work_dir>/curation.json"`.
 
