@@ -89,6 +89,171 @@ def _compute_chunk_windows(total_height: int, chunk_height: int, overlap: int) -
     return windows
 
 
+def _find_clean_gutter_bands(strip: Image.Image, min_band_h: int = 6) -> tuple[list[tuple[int, int]], np.ndarray]:
+    """Identify contiguous clean uniform neutral (white/black/gray) horizontal gutter bands in a vertical strip."""
+    arr = np.asarray(strip.convert("RGB") if strip.mode != "RGB" else strip, dtype=np.uint8)
+    if arr.size == 0:
+        return [], np.zeros(0, dtype=np.float32)
+    h, w = arr.shape[:2]
+    margin_ignore = min(8, max(4, int(round(w * 0.007)))) if w >= 120 else 0
+    core = arr[:, margin_ignore : w - margin_ignore, :] if margin_ignore > 0 else arr
+
+    row_std = core.std(axis=(1, 2)).astype(np.float32)
+    row_mean = core.mean(axis=(1, 2)).astype(np.float32)
+    # Reject colorful solid art panels (e.g. orange/blue/red walls) — gutters are white, black, or neutral flat gray
+    chroma = (core.max(axis=2).astype(np.int16) - core.min(axis=2).astype(np.int16)).mean(axis=1)
+    is_neutral = (row_mean >= 235.0) | (row_mean <= 25.0) | (chroma <= 14.0)
+    uniform = (row_std < 6.5) & is_neutral
+
+    bands: list[tuple[int, int]] = []
+    i = 0
+    while i < h:
+        if not uniform[i]:
+            i += 1
+            continue
+        j = i + 1
+        while j < h and uniform[j]:
+            j += 1
+        if (j - i) >= min_band_h:
+            bands.append((i, j))
+        i = j
+    return bands, row_std
+
+
+def _snap_to_gutter(
+    target_y: int,
+    lo: int,
+    hi: int,
+    bands: list[tuple[int, int]],
+    row_std: np.ndarray,
+) -> tuple[int, bool, tuple[int, int] | None]:
+    """Pick the best uniform gutter near target_y; keep target_y unchanged if already cleanly on/at a gutter."""
+    if hi < lo:
+        return target_y, False, None
+    target_y = max(lo, min(hi, target_y))
+
+    # Do not drift unnecessarily if target_y is already on or immediately bordering a clean gutter band
+    for b0, b1 in bands:
+        if (b0 - 2) <= target_y <= (b1 + 2):
+            return target_y, True, (b0, b1)
+    if 0 <= target_y < len(row_std) and float(row_std[target_y]) < 6.5:
+        return target_y, True, (target_y, target_y + 1)
+
+    best_y: int | None = None
+    best_band: tuple[int, int] | None = None
+    best_score = float("inf")
+    for b0, b1 in bands:
+        ov0, ov1 = max(lo, b0), min(hi, b1 - 1)
+        if ov1 < ov0:
+            continue
+        mid = (b0 + b1) // 2
+        cand = max(ov0, min(ov1, mid))
+        band_len = b1 - b0
+        # Prefer wide clean gutters near target_y
+        score = abs(cand - target_y) - min(120, band_len) * 2.0
+        if score < best_score:
+            best_score = score
+            best_y = cand
+            best_band = (b0, b1)
+
+    if best_y is not None:
+        return best_y, True, best_band
+
+    # Subtle fallback: check immediate narrow uniform row within +-min(120, (hi-lo)//2)
+    r_lo = max(lo, target_y - min(120, (hi - lo) // 2))
+    r_hi = min(hi, target_y + min(120, (hi - lo) // 2))
+    if r_hi >= r_lo and len(row_std) > r_hi:
+        sub = row_std[r_lo : r_hi + 1]
+        min_idx = int(np.argmin(sub))
+        if float(sub[min_idx]) < 8.5:
+            ry = r_lo + min_idx
+            return ry, True, (ry, ry + 1)
+    return target_y, False, None
+
+
+def _compute_gutter_aware_chunk_windows(
+    strip: Image.Image,
+    chunk_height: int,
+    overlap: int,
+) -> tuple[list[tuple[int, int]], dict[str, int]]:
+    """Compute [y_start, y_end) chunk windows snapped to clean horizontal gutters so cuts never slice artwork/faces."""
+    total_height = strip.height
+    if total_height <= chunk_height:
+        return [(0, total_height)], {"gutter_bands": 0, "snapped_cuts": 0, "total_cuts": 0}
+    step = chunk_height - overlap
+    if step <= 0:
+        raise ValueError(f"chunk_height ({chunk_height}) must be greater than overlap ({overlap})")
+
+    bands, row_std = _find_clean_gutter_bands(strip, min_band_h=6)
+    search_r = min(900, max(200, chunk_height // 4))
+    min_ov = max(80, overlap // 2)
+
+    windows: list[tuple[int, int]] = []
+    snapped_cuts = 0
+    total_cuts = 0
+    y = 0
+
+    while y < total_height:
+        if y + chunk_height >= total_height:
+            if not windows or total_height > windows[-1][1]:
+                windows.append((y, total_height))
+            break
+
+        target_end = y + chunk_height
+        lo_end = max(y + int(chunk_height * 0.65), target_end - search_r)
+        hi_end = min(total_height - 1, target_end + search_r)
+        y_end, snapped_end, end_band = _snap_to_gutter(target_end, lo_end, hi_end, bands, row_std)
+        total_cuts += 1
+        if snapped_end:
+            snapped_cuts += 1
+
+        windows.append((y, y_end))
+        if y_end >= total_height:
+            break
+
+        if snapped_end and end_band is not None:
+            # Cut landed cleanly inside an empty horizontal gutter band: start next chunk inside the same gutter band
+            # so zero earlier panels or faces get sliced at the top of the next chunk.
+            b0, _ = end_band
+            next_y = max(y + 100, min(y_end, b0))
+            total_cuts += 1
+            snapped_cuts += 1
+            if next_y + chunk_height >= total_height:
+                windows.append((next_y, total_height))
+                break
+            y = next_y
+            continue
+
+        ideal_next = max(y + 100, y_end - overlap)
+        if ideal_next + chunk_height >= total_height:
+            raw_final_start = max(y + 100, total_height - chunk_height)
+            lo_st = max(y + 100, raw_final_start - search_r)
+            hi_st = min(y_end - min_ov, raw_final_start + search_r)
+            final_start, snapped_st, _ = _snap_to_gutter(raw_final_start, lo_st, hi_st, bands, row_std)
+            total_cuts += 1
+            if snapped_st:
+                snapped_cuts += 1
+            if final_start > windows[-1][0]:
+                windows.append((final_start, total_height))
+            break
+
+        lo_st = max(y + 100, ideal_next - search_r)
+        hi_st = min(y_end - min_ov, ideal_next + search_r)
+        next_y, snapped_st, _ = _snap_to_gutter(ideal_next, lo_st, hi_st, bands, row_std)
+        total_cuts += 1
+        if snapped_st:
+            snapped_cuts += 1
+        if next_y <= y:
+            next_y = y + step
+        y = next_y
+
+    return windows, {
+        "gutter_bands": len(bands),
+        "snapped_cuts": snapped_cuts,
+        "total_cuts": total_cuts,
+    }
+
+
 def _save_preview_jpeg(
     img: Image.Image,
     out_path: Path,
@@ -235,7 +400,7 @@ def stitch_and_chunk(
             strip.paste(img, (0, y_start))
             img.close()
 
-        windows = _compute_chunk_windows(total_height, chunk_height, overlap)
+        windows, gutter_cut_stats = _compute_gutter_aware_chunk_windows(strip, chunk_height, overlap)
         idx = 0
         for win_idx, (y0, y1) in enumerate(windows, start=1):
             chunk_img = strip.crop((0, y0, norm_width, y1))
@@ -283,6 +448,9 @@ def stitch_and_chunk(
     else:
         raise ValueError(f"Unsupported mode {mode!r}; expected 'manhwa' or 'manga'")
 
+    if mode != "manhwa":
+        gutter_cut_stats = None
+
     if not chunks:
         raise ValueError("All chunks were filtered out as blank spacers; check input pages or --blank-threshold")
 
@@ -300,6 +468,7 @@ def stitch_and_chunk(
         "strip_height": strip_height,
         "chunk_height": chunk_height if mode == "manhwa" else None,
         "overlap": overlap if mode == "manhwa" else None,
+        "gutter_cut_stats": gutter_cut_stats if mode == "manhwa" else None,
         "preview_max_width": preview_width,
         "page_spans": page_spans,
         "chunks": chunks,
