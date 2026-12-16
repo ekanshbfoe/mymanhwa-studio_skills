@@ -310,7 +310,11 @@ def _test_internal_phase_a_packaging(tmp: Path) -> None:
     assert "oceanhave/demo-voice" in j_meta["kernel_sources"]
     assert "oceanhave/manga-editor-render-c1" in j_meta["kernel_sources"]
 
-    # 3. Voice packager --cache-dataset attaches Drama 3 + voice cache dataset
+    # 3. Voice packager --cache-dataset attaches Drama 3 + voice cache dataset (after 2-step Pre-Voiceover Sync Audit)
+    import validate_stage as _vs_gate
+
+    assert _vs_gate.main(["--stage", "storyboard", "--file", str(sb), "--sync-audit"]) == 0
+    assert _vs_gate.main(["--stage", "storyboard", "--file", str(sb), "--approve-sync-audit"]) == 0
     v_pkg = tmp / "voice_pkg"
     v_rc = prepare_kaggle_voice_job.main(
         [
@@ -846,6 +850,98 @@ def _test_visual_pacing_v3(tmp: Path) -> None:
     assert tr_arr[:, 0].mean() < 80 and tr_arr[:, -1].mean() < 80, "Render-time hairline trim failed"
 
 
+def _test_panel_weights_render_and_gpu_gate(tmp: Path) -> None:
+    """Verify panel_weights rendering timing in phase5b_render_cpu and Pre-Voiceover Sync Audit GPU blocking."""
+    import validate_stage
+
+    w_dir = tmp / "weighted_render"
+    (w_dir / "panels").mkdir(parents=True, exist_ok=True)
+    colors = [("red", (220, 40, 40)), ("green", (40, 200, 70)), ("blue", (40, 90, 220))]
+    panels_list = []
+    panels_by_id = {}
+    for idx, (cname, rgb) in enumerate(colors, start=1):
+        pid = f"p_{idx:04d}"
+        rel = f"panels/{pid}.png"
+        Image.new("RGB", (600, 900), rgb).save(w_dir / rel)
+        panels_list.append({
+            "panel_id": pid, "image_path": rel, "source_size": [600, 900],
+            "chunk_id": "chunk_0001", "bbox": [10, 10, 900, 900],
+        })
+        panels_by_id[pid] = {"width": 600, "height": 900, "image_path": rel}
+
+    beat = {"beat_id": "b_0001", "panel_ids": ["p_0001", "p_0002", "p_0003"], "emotion": "shock", "preset": {"name": "hold", "params": {}}}
+    bd, sp = phase5b_render_cpu._prepare_beat_assets(beat, panels_by_id, w_dir)
+    # Center pixel check on rendered 1080p frame: equal split at t=1.8s of 10s stays on p_0001 (red);
+    # weighted [0.15, 0.35, 0.50] switches at 1.5s so t=1.8s renders p_0002 (green) and t=5.5s renders p_0003 (blue)!
+    cx, cy = phase5b_render_cpu.CANVAS_W // 2, phase5b_render_cpu.CANVAS_H // 2
+    fr_eq = phase5b_render_cpu._render_single_beat_frame(bd, sp, {"name": "hold", "params": {}}, 1.8, 10.0, "none", 1.8, panel_weights=None)
+    px_eq = fr_eq.getpixel((cx, cy))
+    assert px_eq[0] > 180 and px_eq[1] < 90, f"Equal split at 1.8s should stay on p_0001 (red), got {px_eq}"
+
+    weights = [0.15, 0.35, 0.50]
+    fr_w1 = phase5b_render_cpu._render_single_beat_frame(bd, sp, {"name": "hold", "params": {}}, 1.0, 10.0, "none", 1.0, panel_weights=weights)
+    px_w1 = fr_w1.getpixel((cx, cy))
+    assert px_w1[0] > 180 and px_w1[1] < 90, f"Weighted at 1.0s (<1.5s) should show p_0001 (red), got {px_w1}"
+
+    fr_w2 = phase5b_render_cpu._render_single_beat_frame(bd, sp, {"name": "hold", "params": {}}, 1.8, 10.0, "none", 1.8, panel_weights=weights)
+    px_w2 = fr_w2.getpixel((cx, cy))
+    assert px_w2[1] > 170 and px_w2[0] < 90, f"Weighted at 1.8s (1.5..5.0s) should show p_0002 (green), got {px_w2}"
+
+    fr_w3 = phase5b_render_cpu._render_single_beat_frame(bd, sp, {"name": "hold", "params": {}}, 5.5, 10.0, "none", 5.5, panel_weights=weights)
+    px_w3 = fr_w3.getpixel((cx, cy))
+    assert px_w3[2] > 180 and px_w3[0] < 90, f"Weighted at 5.5s (>=5.0s) should show p_0003 (blue), got {px_w3}"
+
+    # Pre-Voiceover Sync Audit GPU gate: prepare_kaggle_voice_job package blocks if panels.json exists without matching audit
+    (w_dir / "panels.json").write_text(json.dumps({
+        "schema_version": 1, "series_slug": "w-test", "chapter_number": 1, "chapter_id": "ch_0001",
+        "title": "W Test", "layout": "manhwa", "source_pdf": "ch1.pdf", "dropped_pages": [], "panels": panels_list,
+    }, indent=2), encoding="utf-8")
+    sb_doc = {
+        "schema_version": 1, "chapter_number": 1, "chapter_id": "ch_0001", "title": "W Test", "ambient_effect": "dust",
+        "beats": [{
+            "beat_id": "b_0001", "panel_ids": ["p_0001", "p_0002", "p_0003"], "panel_weights": weights,
+            "narration": "[shocked] पहले कदम के बाद पूरा राक्षस सामने आ खड़ा होता है!", "emotion": "shock",
+            "preset": {"name": "hold", "params": {}}, "transition_in": {"name": "cut", "duration": 0.0},
+            "bgm_mood": "action_hype", "sfx": [],
+        }],
+    }
+    sb_path = w_dir / "storyboard.json"
+    sb_path.write_text(json.dumps(sb_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    pkg_dir = tmp / "blocked_voice_pkg"
+    rc_blocked = prepare_kaggle_voice_job.main([
+        "package", "--storyboard", str(sb_path), "--out-dir", str(pkg_dir),
+        "--kaggle-user", "oceanhave", "--no-cache", "--no-auth",
+    ])
+    assert rc_blocked != 0, "Kaggle GPU packaging MUST block when panels.json exists without sync_audit_report.json"
+
+    # Step 1: --sync-audit writes PENDING_VISION_REVIEW -> GPU gate STILL BLOCKS until visually approved!
+    assert validate_stage.main(["--stage", "storyboard", "--file", str(sb_path), "--sync-audit"]) == 0
+    rep_pending = json.loads((w_dir / "sync_audit" / "sync_audit_report.json").read_text(encoding="utf-8"))
+    assert rep_pending["status"] == "PENDING_VISION_REVIEW" and rep_pending["vision_sync_approved"] is False
+    rc_pending = prepare_kaggle_voice_job.main([
+        "package", "--storyboard", str(sb_path), "--out-dir", str(pkg_dir),
+        "--kaggle-user", "oceanhave", "--no-cache", "--no-auth",
+    ])
+    assert rc_pending != 0, "Kaggle GPU packaging MUST block while status is PENDING_VISION_REVIEW"
+
+    # Step 2: --approve-sync-audit -> flips to PASS -> GPU packaging UNBLOCKS!
+    assert validate_stage.main(["--stage", "storyboard", "--file", str(sb_path), "--approve-sync-audit"]) == 0
+    rc_ok = prepare_kaggle_voice_job.main([
+        "package", "--storyboard", str(sb_path), "--out-dir", str(pkg_dir),
+        "--kaggle-user", "oceanhave", "--no-cache", "--no-auth",
+    ])
+    assert rc_ok == 0, "Kaggle GPU packaging should succeed after --approve-sync-audit"
+
+    # Step 3: Editing storyboard.json after approval -> GPU gate RE-BLOCKS!
+    sb_doc["beats"][0]["narration"] = "[shocked] पहले कदम के ठीक बाद पूरा राक्षस सामने आ खड़ा होता है!"
+    sb_path.write_text(json.dumps(sb_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    rc_reblocked = prepare_kaggle_voice_job.main([
+        "package", "--storyboard", str(sb_path), "--out-dir", str(pkg_dir),
+        "--kaggle-user", "oceanhave", "--no-cache", "--no-auth",
+    ])
+    assert rc_reblocked != 0, "Kaggle GPU packaging MUST re-block after storyboard.json changes post-approval"
+
+
 def main() -> int:
     _test_watermark_placement()
     _test_romcom_genre_adaptation()
@@ -857,10 +953,11 @@ def main() -> int:
         _test_problem1_batching_auth_and_option_a(tmp)
         _test_fixes_2_to_7(tmp)
         _test_visual_pacing_v3(tmp)
+        _test_panel_weights_render_and_gpu_gate(tmp)
     print(
         "ALL PHASE 8 TESTS PASSED: top-right watermark, Ep1/Ep2/Mega single color-matched outro, CH 1-6 badge, "
         "timestamps, duplicate Chapter prefix strip, batching, auth dataset, Option A status, calibration leak guards, "
-        "ambient_effect, curl streaming upload, and Romcom theme."
+        "ambient_effect, curl streaming upload, panel_weights render timing, sync-audit GPU gate, and Romcom theme."
     )
     return 0
 

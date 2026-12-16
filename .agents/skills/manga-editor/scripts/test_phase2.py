@@ -344,6 +344,139 @@ def test_memory_engine(tmp: Path) -> None:
     assert "Royal scouts spot a second red rift" in story_md
 
 
+def test_panel_weights_and_sync_audit(tmp: Path) -> None:
+    """Verify panel_weights validation/auto-normalization, gap/dupe blocking, and --sync-audit sheets."""
+    from PIL import Image, ImageDraw
+    import schemas
+
+    sync_dir = tmp / "sync_ch1"
+    (sync_dir / "panels").mkdir(parents=True, exist_ok=True)
+    panels_list = []
+    for idx, color in enumerate([(190, 60, 60), (60, 170, 90), (60, 110, 210)], start=1):
+        pid = f"p_{idx:04d}"
+        rel = f"panels/{pid}.png"
+        im = Image.new("RGB", (600, 900), color)
+        ImageDraw.Draw(im).rectangle((40, 40, 560, 860), outline=(255, 255, 255), width=4)
+        im.save(sync_dir / rel)
+        panels_list.append(
+            {
+                "panel_id": pid,
+                "image_path": rel,
+                "source_size": [600, 900],
+                "chunk_id": "chunk_0001",
+                "bbox": [10, 10, 900, 900],
+            }
+        )
+    panels_doc = {
+        "schema_version": 1,
+        "series_slug": "sync-test",
+        "chapter_number": 1,
+        "chapter_id": "ch_0001",
+        "title": "Sync Test",
+        "layout": "manhwa",
+        "source_pdf": "ch1.pdf",
+        "dropped_pages": [],
+        "panels": panels_list,
+    }
+    (sync_dir / "panels.json").write_text(json.dumps(panels_doc, indent=2), encoding="utf-8")
+
+    # 1. Valid panel_weights auto-normalized
+    sb_valid = {
+        "schema_version": 1,
+        "chapter_number": 1,
+        "chapter_id": "ch_0001",
+        "title": "Sync Test",
+        "ambient_effect": "dust",
+        "beats": [
+            {
+                "beat_id": "b_0001",
+                "panel_ids": ["p_0001"],
+                "narration": "अंधेरे कमरे में पहला कदम रखते ही वो रुक जाता है।",
+                "emotion": "tense",
+                "preset": {"name": "hold", "params": {}},
+                "transition_in": {"name": "cut", "duration": 0.0},
+                "bgm_mood": "action_hype",
+                "sfx": [],
+            },
+            {
+                "beat_id": "b_0002",
+                "panel_ids": ["p_0002", "p_0003"],
+                "panel_weights": [1.0, 3.0],
+                "narration": "[shocked] अचानक परछाई हिलती है और सामने पूरा राक्षस खड़ा दिखता है!",
+                "emotion": "shock",
+                "preset": {"name": "zoom", "params": {"from": 1.0, "to": 1.12, "focus": [0.5, 0.5]}},
+                "transition_in": {"name": "cut", "duration": 0.0},
+                "bgm_mood": "action_hype",
+                "sfx": [],
+            },
+        ],
+    }
+    model = schemas.StoryboardDoc.model_validate(sb_valid)
+    assert model.beats[1].panel_weights == [0.25, 0.75], f"Expected [0.25, 0.75], got {model.beats[1].panel_weights}"
+    assert model.beats[0].panel_weights is None
+
+    sb_file = sync_dir / "storyboard.json"
+    sb_file.write_text(json.dumps(sb_valid, ensure_ascii=False, indent=2), encoding="utf-8")
+    res = _run_cli("validate_stage.py", ["--stage", "storyboard", "--file", str(sb_file), "--sync-audit"])
+    assert res.returncode == 0, f"--sync-audit failed on valid storyboard: {res.stderr}"
+    audit_rep = json.loads((sync_dir / "sync_audit" / "sync_audit_report.json").read_text(encoding="utf-8"))
+    assert audit_rep["status"] == "PENDING_VISION_REVIEW" and audit_rep["vision_sync_approved"] is False, (
+        f"--sync-audit must never auto-PASS: {audit_rep}"
+    )
+    assert audit_rep["sheets"] and Path(audit_rep["sheets"][0]).is_file()
+
+    # Cannot combine --sync-audit and --approve-sync-audit in one invocation
+    res_combo = _run_cli(
+        "validate_stage.py",
+        ["--stage", "storyboard", "--file", str(sb_file), "--sync-audit", "--approve-sync-audit"],
+    )
+    assert res_combo.returncode != 0, "Combining --sync-audit and --approve-sync-audit must fail"
+
+    # Explicit 2-step approval flips PENDING_VISION_REVIEW -> PASS
+    res_app = _run_cli(
+        "validate_stage.py",
+        ["--stage", "storyboard", "--file", str(sb_file), "--approve-sync-audit", "--notes", "visual sync ok"],
+    )
+    assert res_app.returncode == 0, f"--approve-sync-audit failed: {res_app.stderr}"
+    audit_rep2 = json.loads((sync_dir / "sync_audit" / "sync_audit_report.json").read_text(encoding="utf-8"))
+    assert audit_rep2["status"] == "PASS" and audit_rep2["vision_sync_approved"] is True
+    assert audit_rep2["approved_notes"] == "visual sync ok"
+
+    # Editing storyboard.json invalidates previous approval until refreshed
+    edited_sb = json.loads(json.dumps(sb_valid))
+    edited_sb["beats"][0]["narration"] = "अंधेरे कमरे में पहला कदम रखते ही वो पूरी तरह रुक जाता है।"
+    sb_file.write_text(json.dumps(edited_sb, ensure_ascii=False, indent=2), encoding="utf-8")
+    res_stale = _run_cli("validate_stage.py", ["--stage", "storyboard", "--file", str(sb_file), "--approve-sync-audit"])
+    assert res_stale.returncode != 0, "--approve-sync-audit must fail when storyboard changed after sheet generation"
+    # Restore original for remaining assertions
+    sb_file.write_text(json.dumps(sb_valid, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 2. Invalid panel_weights cases: length mismatch, <= 0, tiny sliver < 0.05
+    for bad_w in ([0.5], [0.0, 1.0], [-0.2, 1.2], [0.02, 0.98]):
+        bad = json.loads(json.dumps(sb_valid))
+        bad["beats"][1]["panel_weights"] = bad_w
+        bf = tmp / "bad_weights.json"
+        bf.write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+        r_bad = _run_cli("validate_stage.py", ["--stage", "storyboard", "--file", str(bf)])
+        assert r_bad.returncode != 0, f"Invalid panel_weights {bad_w} should fail validation"
+
+    # 3. Structural gap & cross-beat duplicate rejection
+    bad_gap = json.loads(json.dumps(sb_valid))
+    bad_gap["beats"][1]["panel_ids"] = ["p_0003"]
+    bad_gap["beats"][1].pop("panel_weights", None)
+    bg_file = tmp / "bad_gap.json"
+    bg_file.write_text(json.dumps(bad_gap, ensure_ascii=False), encoding="utf-8")
+    r_gap = _run_cli("validate_stage.py", ["--stage", "storyboard", "--file", str(bg_file)])
+    assert r_gap.returncode != 0, "Panel gap p_0001 -> p_0003 should be rejected"
+
+    bad_dupe = json.loads(json.dumps(sb_valid))
+    bad_dupe["beats"][1]["panel_ids"] = ["p_0001", "p_0002"]
+    bd_file = tmp / "bad_dupe.json"
+    bd_file.write_text(json.dumps(bad_dupe, ensure_ascii=False), encoding="utf-8")
+    r_dupe = _run_cli("validate_stage.py", ["--stage", "storyboard", "--file", str(bd_file)])
+    assert r_dupe.returncode != 0, "Duplicate p_0001 across beats should be rejected"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="test_phase2.py",
@@ -356,8 +489,9 @@ def main() -> int:
         tmp = Path(tmp_dir)
         test_stage_validation(tmp)
         test_memory_engine(tmp)
+        test_panel_weights_and_sync_audit(tmp)
 
-    print("ALL PHASE 2 TESTS PASSED: --help, schemas/validators, Hinglish, SFX catalog, and Ch1->Ch2 memory merge.")
+    print("ALL PHASE 2 TESTS PASSED: --help, schemas/validators, Hinglish, SFX catalog, Ch1->Ch2 memory merge, panel_weights, and sync-audit.")
     return 0
 
 
