@@ -20,6 +20,114 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from schemas import TimelineDoc  # noqa: E402
+from prepare_kaggle_voice_job import verify_wav_byte_integrity  # noqa: E402
+
+_SPEECH_SR = 16000
+_VOICE_WAV_DEAD_DB = -45.0
+_MP4_REL_DROP_DB = 8.5
+_SHORT_BEAT_S = 1.5
+_SHORT_BEAT_TOLERANCE_DB = 3.0
+
+
+def _fmt_ts(sec: float) -> str:
+    m, s = divmod(max(0.0, sec), 60.0)
+    return f"{int(m):02d}:{s:05.2f}"
+
+
+def _measure_speech_band_per_beat(ffmpeg: str, media_path: Path, beats: list) -> list[dict]:
+    """Decode audio via 300-3400 Hz bandpass @ 16 kHz mono and compute active RMS dBFS per beat."""
+    raw = subprocess.check_output(
+        [
+            ffmpeg, "-y", "-hide_banner", "-v", "error",
+            "-i", str(media_path),
+            "-af", "highpass=f=300,lowpass=f=3400",
+            "-ac", "1", "-ar", str(_SPEECH_SR), "-f", "s16le", "pipe:1",
+        ]
+    )
+    samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    out: list[dict] = []
+    for tb in beats:
+        s_ms = int(tb.start_ms)
+        a_ms = int(round(float(tb.audio_duration_s) * 1000.0)) if getattr(tb, "audio_duration_s", 0.0) > 0.05 else int(tb.end_ms - tb.start_ms)
+        e_ms = min(int(tb.end_ms), s_ms + max(50, a_ms))
+        s_idx = max(0, int(round(s_ms * _SPEECH_SR / 1000.0)))
+        e_idx = min(len(samples), int(round(e_ms * _SPEECH_SR / 1000.0)))
+        seg = samples[s_idx:e_idx]
+        if len(seg) == 0:
+            db = -120.0
+        else:
+            rms = float(np.sqrt(np.mean(seg * seg)))
+            db = round(20.0 * float(np.log10(max(rms, 1e-6))), 2)
+        out.append({
+            "beat_id": tb.beat_id,
+            "timestamp": _fmt_ts(s_ms / 1000.0),
+            "start_s": round(s_ms / 1000.0, 3),
+            "duration_s": round(float(tb.duration_s), 3),
+            "speech_band_db": db,
+        })
+    return out
+
+
+def check_speech_band_gate(
+    ffmpeg: str,
+    video_path: Path,
+    tl: TimelineDoc,
+    timeline_path: Path,
+    voice_wav_path: Path | None = None,
+) -> tuple[list[str], dict]:
+    """Detect per-beat 300-3400 Hz speech dropouts in final MP4 and dead beats/truncation in voice.wav."""
+    failures: list[str] = []
+    mp4_beats = _measure_speech_band_per_beat(ffmpeg, video_path, tl.beats)
+    ref_levels = [b["speech_band_db"] for b in mp4_beats if b["duration_s"] >= _SHORT_BEAT_S] or [
+        b["speech_band_db"] for b in mp4_beats
+    ]
+    median_db = round(float(np.median(ref_levels)), 2) if ref_levels else -120.0
+    dropout_beats: list[dict] = []
+    for b in mp4_beats:
+        tol = _SHORT_BEAT_TOLERANCE_DB if b["duration_s"] < _SHORT_BEAT_S else 0.0
+        limit_drop = _MP4_REL_DROP_DB + tol
+        drop_db = round(median_db - b["speech_band_db"], 2)
+        if drop_db > limit_drop:
+            entry = {**b, "drop_db": drop_db, "limit_drop_db": limit_drop}
+            dropout_beats.append(entry)
+            failures.append(
+                f"speech_band dropout at {b['beat_id']} ({b['timestamp']}): "
+                f"{b['speech_band_db']:.2f} dB ({drop_db:.2f} dB below median {median_db:.2f} dB)"
+            )
+
+    wav_cand = voice_wav_path if voice_wav_path is not None else (timeline_path.parent / "voice.wav")
+    voice_checked = False
+    dead_beats: list[dict] = []
+    if wav_cand.is_file():
+        voice_checked = True
+        try:
+            verify_wav_byte_integrity(wav_cand)
+            wav_beats = _measure_speech_band_per_beat(ffmpeg, wav_cand, tl.beats)
+            for wb in wav_beats:
+                dead_thresh = _VOICE_WAV_DEAD_DB - (_SHORT_BEAT_TOLERANCE_DB if wb["duration_s"] < _SHORT_BEAT_S else 0.0)
+                if wb["speech_band_db"] < dead_thresh:
+                    entry = {**wb, "threshold_db": dead_thresh}
+                    dead_beats.append(entry)
+                    failures.append(
+                        f"dead beat in voice.wav at {wb['beat_id']} ({wb['timestamp']}): "
+                        f"{wb['speech_band_db']:.2f} dB < {dead_thresh:.1f} dB"
+                    )
+        except Exception as exc:
+            failures.append(f"voice.wav byte-integrity failure ({exc})")
+
+    gate_report = {
+        "passed": len(failures) == 0,
+        "band_hz": [300, 3400],
+        "median_db": median_db,
+        "beat_count": len(mp4_beats),
+        "min_beat_db": min((b["speech_band_db"] for b in mp4_beats), default=-120.0),
+        "max_beat_db": max((b["speech_band_db"] for b in mp4_beats), default=-120.0),
+        "dropout_beats": dropout_beats,
+        "voice_wav_checked": voice_checked,
+        "voice_wav_path": str(wav_cand) if voice_checked else None,
+        "dead_beats": dead_beats,
+    }
+    return failures, gate_report
 
 
 def _resolve_ffmpeg_tools() -> tuple[str, str]:
@@ -103,6 +211,7 @@ def run_qa(
     chapter_id: str | None = None,
     delta_path: Path | None = None,
     max_dur_diff: float = 0.25,
+    voice_wav_path: Path | None = None,
 ) -> tuple[bool, dict]:
     """Run full video/audio/frame/memory QA and emit qa_frames.jpg + qa_report.json."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -170,6 +279,11 @@ def run_qa(
     if tp is None or tp > 0.0:
         failures.append(f"true peak exceeds 0.0 dBTP: {tp}")
 
+    speech_failures, speech_gate = check_speech_band_gate(
+        ffmpeg, video_path, tl, timeline_path, voice_wav_path=voice_wav_path
+    )
+    failures.extend(speech_failures)
+
     # Extract 6 evenly spaced sample frames -> qa_frames.jpg
     fractions = (0.10, 0.26, 0.42, 0.58, 0.74, 0.90)
     frame_stats: list[dict] = []
@@ -228,6 +342,7 @@ def run_qa(
             "duration_diff_s": round(dur_diff, 3),
             "integrated_lufs": lufs,
             "true_peak_dbtp": tp,
+            "speech_band_gate": speech_gate,
             "sample_frames": frame_stats,
         },
         "memory_gate": mem_report,
@@ -248,6 +363,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--series-dir", required=True, type=Path, help="Series memory folder (contains series_bible.json, memory_log.jsonl, etc.).")
     p.add_argument("--chapter-id", default=None, help="Optional chapter_id override (defaults to timeline.json chapter_id).")
     p.add_argument("--delta", type=Path, default=None, help="Optional memory_delta.json to verify delta_sha256 match.")
+    p.add_argument("--voice-wav", type=Path, default=None, help="Optional voice.wav path (auto-detected alongside timeline.json when omitted).")
     p.add_argument("--out-dir", type=Path, default=None, help="Directory for qa_frames.jpg and qa_report.json (defaults to video parent).")
     p.add_argument("--max-dur-diff", type=float, default=0.25, help="Max allowed duration diff vs timeline.json in seconds (default: 0.25).")
     return p
@@ -264,6 +380,7 @@ def main(argv: list[str] | None = None) -> int:
         chapter_id=args.chapter_id,
         delta_path=args.delta,
         max_dur_diff=args.max_dur_diff,
+        voice_wav_path=args.voice_wav,
     )
     print(json.dumps({"status": report["status"], "qa_report": str(out_dir / "qa_report.json"), "qa_frames": report["qa_frames"], "failures": report["failures"]}, indent=2))
     return 0 if passed else 1
