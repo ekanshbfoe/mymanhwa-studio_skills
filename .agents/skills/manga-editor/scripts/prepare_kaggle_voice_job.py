@@ -8,6 +8,7 @@ import base64
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -454,6 +455,60 @@ def cmd_package(args: argparse.Namespace) -> int:
     return 0
 
 
+def verify_wav_byte_integrity(wav_path: Path) -> tuple[float, int]:
+    """Verify RIFF data chunk headers match actual bytes on disk (rejects truncated WAV downloads)."""
+    if not wav_path.is_file():
+        raise FileNotFoundError(f"WAV file not found: {wav_path}")
+    actual_bytes = wav_path.stat().st_size
+    if actual_bytes < 44:
+        raise ValueError(f"Truncated WAV header ({actual_bytes} bytes < 44): {wav_path}")
+
+    data_offset: int | None = None
+    data_chunk_size = 0
+    with wav_path.open("rb") as fh:
+        riff_hdr = fh.read(12)
+        if len(riff_hdr) < 12:
+            raise ValueError(f"Incomplete RIFF header in {wav_path}")
+        riff_id, _, wave_id = struct.unpack("<4sI4s", riff_hdr)
+        if riff_id != b"RIFF" or wave_id != b"WAVE":
+            raise ValueError(f"Invalid WAV RIFF/WAVE signature in {wav_path}: {riff_id!r}/{wave_id!r}")
+        while True:
+            ch_hdr = fh.read(8)
+            if len(ch_hdr) < 8:
+                break
+            chunk_id, chunk_size = struct.unpack("<4sI", ch_hdr)
+            if chunk_id == b"data":
+                data_offset = fh.tell()
+                data_chunk_size = int(chunk_size)
+                break
+            fh.seek(chunk_size + (chunk_size & 1), 1)
+
+    if data_offset is None:
+        raise ValueError(f"WAV missing RIFF data chunk: {wav_path}")
+
+    with wave.open(str(wav_path), "rb") as wf:
+        nchannels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        wav_rate = wf.getframerate()
+        nframes = wf.getnframes()
+
+    if nframes <= 0 or wav_rate <= 0 or nchannels <= 0 or sampwidth <= 0:
+        raise ValueError(f"Empty or invalid WAV stream geometry in {wav_path}")
+
+    expected_pcm_bytes = nframes * nchannels * sampwidth
+    required_bytes = data_offset + expected_pcm_bytes
+    if data_chunk_size < expected_pcm_bytes:
+        raise ValueError(
+            f"Corrupt WAV data chunk in {wav_path.name}: chunk_size={data_chunk_size:,} < expected={expected_pcm_bytes:,}"
+        )
+    if actual_bytes < required_bytes:
+        raise ValueError(
+            f"Truncated WAV file {wav_path.name}: actual {actual_bytes:,} bytes < required {required_bytes:,} bytes "
+            f"(missing {required_bytes - actual_bytes:,} bytes for {nframes / wav_rate:.3f}s audio)"
+        )
+    return nframes / wav_rate, wav_rate
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     out_dir: Path = args.out_dir
     required = ("voice.wav", "timeline.json", "narrator_female.voice.gguf", "report.json")
@@ -483,9 +538,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
     tl_data = json.loads(tl_path.read_text(encoding="utf-8-sig"))
     tl_model = TimelineDoc.model_validate(tl_data)
 
-    with wave.open(str(out_dir / "voice.wav"), "rb") as wf:
-        wav_duration_s = wf.getnframes() / wf.getframerate()
-        wav_rate = wf.getframerate()
+    try:
+        wav_duration_s, wav_rate = verify_wav_byte_integrity(out_dir / "voice.wav")
+    except (OSError, ValueError, wave.Error, struct.error) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     tl_duration_s = tl_model.total_duration_ms / 1000.0
     if abs(wav_duration_s - tl_duration_s) > 0.15:
