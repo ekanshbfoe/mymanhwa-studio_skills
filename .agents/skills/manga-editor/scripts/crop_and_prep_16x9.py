@@ -24,6 +24,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from ram_guard import guarded_image_job  # noqa: E402
 from schemas import CANVAS_HEIGHT, CANVAS_WIDTH, MAX_UPSCALE, PanelsManifest  # noqa: E402
 
 # Optional 16:9 Queen Manga static debug framing constants (Step 6 renders dynamically by default)
@@ -838,217 +839,218 @@ def crop_and_prep(
     num_chunks = len(chunk_list)
     page_spans = chunks_meta["page_spans"]
 
-    reader = _PageStripReader(work_dir, mode, page_spans, chunk_list)
     candidates: list[dict[str, Any]] = []
     gutter_items: list[dict[str, Any]] = []
 
-    try:
-        for chunk in chunk_list:
-            cid = chunk["chunk_id"]
-            c_idx = int(chunk["index"])
-            cw = int(chunk["width"])
-            ch = int(chunk["height"])
-            y_off = int(chunk["y_offset"])
+    with guarded_image_job("crop_and_prep"):
+        reader = _PageStripReader(work_dir, mode, page_spans, chunk_list)
+        try:
+            for chunk in chunk_list:
+                cid = chunk["chunk_id"]
+                c_idx = int(chunk["index"])
+                cw = int(chunk["width"])
+                ch = int(chunk["height"])
+                y_off = int(chunk["y_offset"])
 
-            boxes = panels_by_chunk.get(cid, [])
+                boxes = panels_by_chunk.get(cid, [])
 
-            for item in boxes:
-                y_min, x_min, y_max, x_max = item["bbox"]
-                y_min_c = max(0, min(999, y_min))
-                x_min_c = max(0, min(999, x_min))
-                y_max_c = max(y_min_c + 1, min(1000, y_max))
-                x_max_c = max(x_min_c + 1, min(1000, x_max))
+                for item in boxes:
+                    y_min, x_min, y_max, x_max = item["bbox"]
+                    y_min_c = max(0, min(999, y_min))
+                    x_min_c = max(0, min(999, x_min))
+                    y_max_c = max(y_min_c + 1, min(1000, y_max))
+                    x_max_c = max(x_min_c + 1, min(1000, x_max))
 
-                lx1 = max(0, min(cw - 1, round(x_min_c / 1000.0 * cw)))
-                lx2 = max(lx1 + 1, min(cw, round(x_max_c / 1000.0 * cw)))
-                ly1 = max(0, min(ch - 1, round(y_min_c / 1000.0 * ch)))
-                ly2 = max(ly1 + 1, min(ch, round(y_max_c / 1000.0 * ch)))
+                    lx1 = max(0, min(cw - 1, round(x_min_c / 1000.0 * cw)))
+                    lx2 = max(lx1 + 1, min(cw, round(x_max_c / 1000.0 * cw)))
+                    ly1 = max(0, min(ch - 1, round(y_min_c / 1000.0 * ch)))
+                    ly2 = max(ly1 + 1, min(ch, round(y_max_c / 1000.0 * ch)))
 
-                if (lx2 - lx1) < MIN_PANEL_DIM_PX or (ly2 - ly1) < MIN_PANEL_DIM_PX:
-                    continue
+                    if (lx2 - lx1) < MIN_PANEL_DIM_PX or (ly2 - ly1) < MIN_PANEL_DIM_PX:
+                        continue
 
-                gx1, gy1, gx2, gy2 = lx1, y_off + ly1, lx2, y_off + ly2
-                top_clipped = mode == "manhwa" and c_idx > 1 and y_min_c <= 15
-                bot_clipped = mode == "manhwa" and c_idx < num_chunks and y_max_c >= 985
-                if mode == "manhwa":
-                    probe_crop = reader.crop_global_box((gx1, gy1, gx2, gy2), chunk)
-                    trim_span = _trim_fade_y_bounds_from_crop(probe_crop, gy1, gy2)
-                    probe_crop.close()
-                else:
-                    trim_span = (gy1, gy2)
+                    gx1, gy1, gx2, gy2 = lx1, y_off + ly1, lx2, y_off + ly2
+                    top_clipped = mode == "manhwa" and c_idx > 1 and y_min_c <= 15
+                    bot_clipped = mode == "manhwa" and c_idx < num_chunks and y_max_c >= 985
+                    if mode == "manhwa":
+                        probe_crop = reader.crop_global_box((gx1, gy1, gx2, gy2), chunk)
+                        trim_span = _trim_fade_y_bounds_from_crop(probe_crop, gy1, gy2)
+                        probe_crop.close()
+                    else:
+                        trim_span = (gy1, gy2)
 
-                page_num = (
-                    int(chunk["page_number"])
-                    if mode == "manga"
-                    else _owning_page(gy1, gy2, page_spans)
-                )
-                candidates.append(
-                    {
-                        "chunk": chunk,
-                        "global_xyxy": (gx1, gy1, gx2, gy2),
-                        "trim_y_span": trim_span,
-                        "area": (gx2 - gx1) * (gy2 - gy1),
-                        "top_clipped": top_clipped,
-                        "bottom_clipped": bot_clipped,
-                        "is_edge_clipped": top_clipped or bot_clipped,
-                        "page_scope": "strip" if mode == "manhwa" else f"page_{page_num}",
-                        "chunk_or_page": page_num,
-                        "ocr_text": item["ocr_text"],
-                    }
-                )
+                    page_num = (
+                        int(chunk["page_number"])
+                        if mode == "manga"
+                        else _owning_page(gy1, gy2, page_spans)
+                    )
+                    candidates.append(
+                        {
+                            "chunk": chunk,
+                            "global_xyxy": (gx1, gy1, gx2, gy2),
+                            "trim_y_span": trim_span,
+                            "area": (gx2 - gx1) * (gy2 - gy1),
+                            "top_clipped": top_clipped,
+                            "bottom_clipped": bot_clipped,
+                            "is_edge_clipped": top_clipped or bot_clipped,
+                            "page_scope": "strip" if mode == "manhwa" else f"page_{page_num}",
+                            "chunk_or_page": page_num,
+                            "ocr_text": item["ocr_text"],
+                        }
+                    )
 
-            for g in gutters_by_chunk.get(cid, []):
-                gy = y_off + round(max(0, min(1000, int(g["y_center"]))) / 1000.0 * ch)
-                g_page = int(chunk["page_number"]) if mode == "manga" else _owning_page(gy, gy + 1, page_spans)
-                gutter_items.append(
-                    {
-                        "gy": gy,
-                        "text": g["text"],
-                        "page_scope": "strip" if mode == "manhwa" else f"page_{g_page}",
-                    }
-                )
+                for g in gutters_by_chunk.get(cid, []):
+                    gy = y_off + round(max(0, min(1000, int(g["y_center"]))) / 1000.0 * ch)
+                    g_page = int(chunk["page_number"]) if mode == "manga" else _owning_page(gy, gy + 1, page_spans)
+                    gutter_items.append(
+                        {
+                            "gy": gy,
+                            "text": g["text"],
+                            "page_scope": "strip" if mode == "manhwa" else f"page_{g_page}",
+                        }
+                    )
 
-        if not candidates:
-            raise ValueError("No valid panel detections found in detections.json")
+            if not candidates:
+                raise ValueError("No valid panel detections found in detections.json")
 
-        deduped, seam_merges = _deduplicate_and_union_candidates(
-            candidates, iou_threshold, containment_threshold
-        )
-        ordered = _sort_reading_order(deduped, mode)
+            deduped, seam_merges = _deduplicate_and_union_candidates(
+                candidates, iou_threshold, containment_threshold
+            )
+            ordered = _sort_reading_order(deduped, mode)
 
-        # Prep each panel: edge shave -> auto-trim top/bottom empty gutters -> split double-panel gutters -> drop fillers
-        cleaned_entries: list[dict[str, Any]] = []
-        edge_shaved_count = 0
-        gutter_trimmed_count = 0
-        multi_panel_splits = 0
-        dropped_filler_panels: list[dict[str, Any]] = []
-        fallback_first: tuple[dict[str, Any], Image.Image, tuple[int, int, int, int]] | None = None
+            # Prep each panel: edge shave -> auto-trim top/bottom empty gutters -> split double-panel gutters -> drop fillers
+            cleaned_entries: list[dict[str, Any]] = []
+            edge_shaved_count = 0
+            gutter_trimmed_count = 0
+            multi_panel_splits = 0
+            dropped_filler_panels: list[dict[str, Any]] = []
+            fallback_first: tuple[dict[str, Any], Image.Image, tuple[int, int, int, int]] | None = None
 
-        for idx_ord, cand in enumerate(ordered, start=1):
-            gx1, gy1, gx2, gy2 = cand["global_xyxy"]
-            raw_crop = reader.crop_global_box((gx1, gy1, gx2, gy2), cand["chunk"])
-            if fallback_first is None:
-                fallback_first = (cand, raw_crop.copy(), (gx1, gy1, gx2, gy2))
+            for idx_ord, cand in enumerate(ordered, start=1):
+                gx1, gy1, gx2, gy2 = cand["global_xyxy"]
+                raw_crop = reader.crop_global_box((gx1, gy1, gx2, gy2), cand["chunk"])
+                if fallback_first is None:
+                    fallback_first = (cand, raw_crop.copy(), (gx1, gy1, gx2, gy2))
 
-            # Refinement #3: check >85% blank-void / flat-cloud filler on raw crop BEFORE trimming/splitting
-            raw_filler, raw_reason = _is_zero_value_filler_panel(raw_crop)
-            if raw_filler:
-                dropped_filler_panels.append(
-                    {
-                        "source_order": idx_ord,
-                        "bbox_px": [gx1, gy1, gx2, gy2],
-                        "reason": raw_reason,
-                    }
-                )
-                raw_crop.close()
-                continue
-
-            shaved_crop, dl, dr = _shave_horizontal_edges(raw_crop)
-            if shaved_crop is not raw_crop:
-                raw_crop.close()
-                edge_shaved_count += 1
-            sgx1, sgx2 = gx1 + dl, gx2 - dr
-
-            trimmed_crop, ty1, ty2 = _trim_empty_vertical_gutters(shaved_crop)
-            if trimmed_crop is not shaved_crop:
-                shaved_crop.close()
-                gutter_trimmed_count += 1
-            sgy1, sgy2 = gy1 + ty1, gy1 + ty2
-
-            sub_panels = _split_double_panel_crop(trimmed_crop)
-            if len(sub_panels) > 1:
-                multi_panel_splits += len(sub_panels) - 1
-                trimmed_crop.close()
-
-            for sub_img, ry1, ry2 in sub_panels:
-                f_gx1, f_gy1, f_gx2, f_gy2 = sgx1, sgy1 + ry1, sgx2, sgy1 + ry2
-                is_filler, filler_reason = _is_zero_value_filler_panel(sub_img)
-                if is_filler:
+                # Refinement #3: check >85% blank-void / flat-cloud filler on raw crop BEFORE trimming/splitting
+                raw_filler, raw_reason = _is_zero_value_filler_panel(raw_crop)
+                if raw_filler:
                     dropped_filler_panels.append(
                         {
                             "source_order": idx_ord,
-                            "bbox_px": [f_gx1, f_gy1, f_gx2, f_gy2],
-                            "reason": filler_reason,
+                            "bbox_px": [gx1, gy1, gx2, gy2],
+                            "reason": raw_reason,
                         }
                     )
-                    sub_img.close()
+                    raw_crop.close()
                     continue
 
-                own_page = (
-                    int(cand["chunk"]["page_number"])
-                    if mode == "manga"
-                    else _owning_page(f_gy1, f_gy2, page_spans)
-                )
-                cleaned_entries.append(
-                    {
-                        **cand,
-                        "global_xyxy": (f_gx1, f_gy1, f_gx2, f_gy2),
-                        "chunk_or_page": own_page,
-                        "_crop_img": sub_img,
-                    }
-                )
+                shaved_crop, dl, dr = _shave_horizontal_edges(raw_crop)
+                if shaved_crop is not raw_crop:
+                    raw_crop.close()
+                    edge_shaved_count += 1
+                sgx1, sgx2 = gx1 + dl, gx2 - dr
 
-        if not cleaned_entries and fallback_first is not None:
-            fb_cand, fb_img, fb_box = fallback_first
-            cleaned_entries.append({**fb_cand, "global_xyxy": fb_box, "_crop_img": fb_img})
-            dropped_filler_panels.clear()
-        elif fallback_first is not None:
-            fallback_first[1].close()
+                trimmed_crop, ty1, ty2 = _trim_empty_vertical_gutters(shaved_crop)
+                if trimmed_crop is not shaved_crop:
+                    shaved_crop.close()
+                    gutter_trimmed_count += 1
+                sgy1, sgy2 = gy1 + ty1, gy1 + ty2
 
-        gutter_count = _dedup_and_attach_gutters(gutter_items, cleaned_entries, mode)
+                sub_panels = _split_double_panel_crop(trimmed_crop)
+                if len(sub_panels) > 1:
+                    multi_panel_splits += len(sub_panels) - 1
+                    trimmed_crop.close()
 
-        panels_dir = work_dir / "panels"
-        panels_dir.mkdir(parents=True, exist_ok=True)
-        for old in panels_dir.glob("p_*.png"):
-            old.unlink()
+                for sub_img, ry1, ry2 in sub_panels:
+                    f_gx1, f_gy1, f_gx2, f_gy2 = sgx1, sgy1 + ry1, sgx2, sgy1 + ry2
+                    is_filler, filler_reason = _is_zero_value_filler_panel(sub_img)
+                    if is_filler:
+                        dropped_filler_panels.append(
+                            {
+                                "source_order": idx_ord,
+                                "bbox_px": [f_gx1, f_gy1, f_gx2, f_gy2],
+                                "reason": filler_reason,
+                            }
+                        )
+                        sub_img.close()
+                        continue
 
-        if frame_16x9:
-            framed_dir = work_dir / "panels_16x9"
-            framed_dir.mkdir(parents=True, exist_ok=True)
-            for old in framed_dir.glob("p_*.png"):
+                    own_page = (
+                        int(cand["chunk"]["page_number"])
+                        if mode == "manga"
+                        else _owning_page(f_gy1, f_gy2, page_spans)
+                    )
+                    cleaned_entries.append(
+                        {
+                            **cand,
+                            "global_xyxy": (f_gx1, f_gy1, f_gx2, f_gy2),
+                            "chunk_or_page": own_page,
+                            "_crop_img": sub_img,
+                        }
+                    )
+
+            if not cleaned_entries and fallback_first is not None:
+                fb_cand, fb_img, fb_box = fallback_first
+                cleaned_entries.append({**fb_cand, "global_xyxy": fb_box, "_crop_img": fb_img})
+                dropped_filler_panels.clear()
+            elif fallback_first is not None:
+                fallback_first[1].close()
+
+            gutter_count = _dedup_and_attach_gutters(gutter_items, cleaned_entries, mode)
+
+            panels_dir = work_dir / "panels"
+            panels_dir.mkdir(parents=True, exist_ok=True)
+            for old in panels_dir.glob("p_*.png"):
                 old.unlink()
 
-        manifest_panels: list[dict[str, Any]] = []
-        for order_idx, cand in enumerate(cleaned_entries, start=1):
-            gx1, gy1, gx2, gy2 = cand["global_xyxy"]
-            panel_crop = cand.pop("_crop_img")
-
-            pid = f"p_{order_idx:04d}"
-            raw_rel = f"panels/{pid}.png"
-            panel_crop.save(work_dir / raw_rel, format="PNG")
-
             if frame_16x9:
-                framed_img = render_queen_manga_16x9(panel_crop)
-                framed_img.save(work_dir / "panels_16x9" / f"{pid}.png", format="PNG")
+                framed_dir = work_dir / "panels_16x9"
+                framed_dir.mkdir(parents=True, exist_ok=True)
+                for old in framed_dir.glob("p_*.png"):
+                    old.unlink()
 
-            if mode == "manhwa":
-                ref_w = int(chunks_meta["strip_width"])
-                ref_h = int(chunks_meta["strip_height"])
-            else:
-                ref_w = int(cand["chunk"]["width"])
-                ref_h = int(cand["chunk"]["height"])
+            manifest_panels: list[dict[str, Any]] = []
+            for order_idx, cand in enumerate(cleaned_entries, start=1):
+                gx1, gy1, gx2, gy2 = cand["global_xyxy"]
+                panel_crop = cand.pop("_crop_img")
 
-            ny1 = max(0, min(999, round(gy1 / ref_h * 1000)))
-            nx1 = max(0, min(999, round(gx1 / ref_w * 1000)))
-            ny2 = max(ny1 + 1, min(1000, round(gy2 / ref_h * 1000)))
-            nx2 = max(nx1 + 1, min(1000, round(gx2 / ref_w * 1000)))
+                pid = f"p_{order_idx:04d}"
+                raw_rel = f"panels/{pid}.png"
+                panel_crop.save(work_dir / raw_rel, format="PNG")
 
-            manifest_panels.append(
-                {
-                    "panel_id": pid,
-                    "order": order_idx,
-                    "chunk_or_page": cand["chunk_or_page"],
-                    "bbox": [ny1, nx1, ny2, nx2],
-                    "image_path": raw_rel,
-                    "source_size": [panel_crop.width, panel_crop.height],
-                    "ocr_text": cand["ocr_text"],
-                    "gutter_text_before": cand.get("gutter_text_before", []),
-                    "gutter_text_after": cand.get("gutter_text_after", []),
-                }
-            )
-            panel_crop.close()
-    finally:
-        reader.close()
+                if frame_16x9:
+                    framed_img = render_queen_manga_16x9(panel_crop)
+                    framed_img.save(work_dir / "panels_16x9" / f"{pid}.png", format="PNG")
+
+                if mode == "manhwa":
+                    ref_w = int(chunks_meta["strip_width"])
+                    ref_h = int(chunks_meta["strip_height"])
+                else:
+                    ref_w = int(cand["chunk"]["width"])
+                    ref_h = int(cand["chunk"]["height"])
+
+                ny1 = max(0, min(999, round(gy1 / ref_h * 1000)))
+                nx1 = max(0, min(999, round(gx1 / ref_w * 1000)))
+                ny2 = max(ny1 + 1, min(1000, round(gy2 / ref_h * 1000)))
+                nx2 = max(nx1 + 1, min(1000, round(gx2 / ref_w * 1000)))
+
+                manifest_panels.append(
+                    {
+                        "panel_id": pid,
+                        "order": order_idx,
+                        "chunk_or_page": cand["chunk_or_page"],
+                        "bbox": [ny1, nx1, ny2, nx2],
+                        "image_path": raw_rel,
+                        "source_size": [panel_crop.width, panel_crop.height],
+                        "ocr_text": cand["ocr_text"],
+                        "gutter_text_before": cand.get("gutter_text_before", []),
+                        "gutter_text_after": cand.get("gutter_text_after", []),
+                    }
+                )
+                panel_crop.close()
+        finally:
+            reader.close()
 
     manifest = {
         "schema_version": 1,
