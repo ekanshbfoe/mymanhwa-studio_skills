@@ -551,6 +551,165 @@ def test_visual_hygiene_6_fixes_ingest_and_crop(tmp: Path) -> None:
     assert len(pre_man["panels"]) == 1 and pre_man["_stats"]["dropped_filler_count"] == 1, f"Expected pre-trim filler dropped, got {pre_man['_stats']}"
 
 
+def test_ram_guard_os_lock_crash_recovery_and_streaming_parity(tmp: Path) -> None:
+    """Verify OS-level lock serialization, crash-safe release, RAM backpressure, and streaming stitch parity."""
+    import os
+    import time
+    import numpy as np
+    from PIL import Image, ImageDraw
+    import ram_guard
+    import stitch_and_chunk as sc
+
+    lock_file = tmp / "pipeline.lock"
+
+    # 1a. Cross-process serialization proof
+    t_log = tmp / "lock_events.jsonl"
+    holder_code = (
+        "import json, sys, time\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+        "from ram_guard import acquire_pipeline_lock\n"
+        "lp, out, tag, hold = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], float(sys.argv[4])\n"
+        "with acquire_pipeline_lock(lock_path=lp, poll_interval_s=0.05, job_label=tag):\n"
+        "    t0 = time.monotonic()\n"
+        "    time.sleep(hold)\n"
+        "    t1 = time.monotonic()\n"
+        "    with open(out, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps({'tag': tag, 't0': t0, 't1': t1}) + '\\n')\n"
+    )
+    p1 = subprocess.Popen([sys.executable, "-c", holder_code, str(lock_file), str(t_log), "job1", "0.7"])
+    time.sleep(0.15)
+    p2 = subprocess.Popen([sys.executable, "-c", holder_code, str(lock_file), str(t_log), "job2", "0.2"])
+    assert p1.wait(timeout=15) == 0, "job1 failed"
+    assert p2.wait(timeout=15) == 0, "job2 failed"
+    events = [json.loads(line) for line in t_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(events) == 2, f"expected 2 lock events, got {events}"
+    ev1, ev2 = sorted(events, key=lambda item: item["t0"])
+    assert ev2["t0"] >= ev1["t1"] - 0.02, f"Lock overlapped across processes: {ev1} vs {ev2}"
+
+    # 1b. Crash-safe OS lock release when holder terminates abruptly via os._exit(1)
+    crash_code = (
+        "import os, sys, time\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+        "from ram_guard import acquire_pipeline_lock\n"
+        "cm = acquire_pipeline_lock(lock_path=Path(sys.argv[1]), poll_interval_s=0.05, job_label='crash_holder')\n"
+        "cm.__enter__()\n"
+        "Path(sys.argv[2]).write_text('LOCKED', encoding='utf-8')\n"
+        "time.sleep(0.3)\n"
+        "os._exit(1)\n"
+    )
+    ready_flag = tmp / "crashed_locked.flag"
+    pc = subprocess.Popen([sys.executable, "-c", crash_code, str(lock_file), str(ready_flag)])
+    deadline = time.monotonic() + 10.0
+    while not ready_flag.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert ready_flag.exists(), "Crash-test holder never acquired lock"
+    # Second process should wait while holder sleeps, then acquire immediately when OS reaps crashed process
+    p_after = subprocess.Popen([sys.executable, "-c", holder_code, str(lock_file), str(t_log), "after_crash", "0.05"])
+    rc_crash = pc.wait(timeout=10)
+    assert rc_crash == 1
+    assert p_after.wait(timeout=10) == 0, "Lock was not released after abrupt holder crash"
+
+    # 2. Pre-start RAM backpressure wait & timeout fallback
+    readings = iter([91.2, 87.4, 82.0])
+    logs: list[str] = []
+    status_ok = ram_guard.wait_for_ram_headroom(
+        max_ram_pct=85.0,
+        poll_interval_s=0.02,
+        timeout_s=2.0,
+        job_label="unit_ram_ok",
+        ram_reader=lambda: {"used_pct": next(readings), "total_mb": 8192.0, "avail_mb": 1200.0},
+        log_fn=logs.append,
+    )
+    assert status_ok["used_pct"] == 82.0
+    assert any("85.0% limit" in line and "waiting for headroom" in line for line in logs), f"Expected wait log, got {logs}"
+
+    timeout_logs: list[str] = []
+    status_to = ram_guard.wait_for_ram_headroom(
+        max_ram_pct=85.0,
+        poll_interval_s=0.03,
+        timeout_s=0.12,
+        job_label="unit_ram_timeout",
+        ram_reader=lambda: {"used_pct": 94.5, "total_mb": 8192.0, "avail_mb": 450.0},
+        log_fn=timeout_logs.append,
+    )
+    assert status_to["used_pct"] == 94.5, f"Expected returned info, got {status_to}"
+    assert any("RAM wait timeout" in line and "proceeding" in line.lower() for line in timeout_logs), (
+        f"Expected timeout log, got {timeout_logs}"
+    )
+
+    # 3. Exact streaming gutter-snapped chunk parity vs. full-strip baseline
+    stream_dir = tmp / "stream_parity"
+    pages_dir = stream_dir / "pages"
+    thumbs_dir = pages_dir / "thumbs"
+    thumbs_dir.mkdir(parents=True, exist_ok=True)
+    w, h = 360, 1400
+    full_strip = Image.new("RGB", (w, h * 4), (255, 255, 255))
+    pages_meta = []
+    rng = np.random.default_rng(42)
+    for p_idx in range(1, 5):
+        page_img = Image.new("RGB", (w, h), (255, 255, 255))
+        draw = ImageDraw.Draw(page_img)
+        # Draw textured art bands separated by uniform gutters at consistent rows
+        for box_y0, box_y1, color in [(60, 560, (220, 80, 70)), (620, 1280, (60, 130, 210))]:
+            noise = rng.integers(0, 40, size=(box_y1 - box_y0, w - 40, 3), dtype=np.uint8)
+            base = np.full_like(noise, color, dtype=np.uint8)
+            patch = Image.fromarray(np.clip(base.astype(np.int16) + noise - 20, 0, 255).astype(np.uint8))
+            page_img.paste(patch, (20, box_y0))
+            draw.rectangle([20, box_y0, w - 21, box_y1 - 1], outline=(10, 10, 10), width=3)
+        rel = f"pages/page_{p_idx:04d}.png"
+        page_img.save(stream_dir / rel, format="PNG")
+        full_strip.paste(page_img, (0, (p_idx - 1) * h))
+        page_img.close()
+        pages_meta.append(
+            {
+                "page_number": p_idx,
+                "image_path": rel,
+                "thumb_path": rel,
+                "width": w,
+                "height": h,
+                "thumb_width": w,
+                "thumb_height": h,
+            }
+        )
+    (stream_dir / "pages_meta.json").write_text(
+        json.dumps({"schema_version": 1, "source_pdf": "synthetic.pdf", "pages": pages_meta}),
+        encoding="utf-8",
+    )
+
+    prev_lock_env = os.environ.get("MANGA_PIPELINE_LOCK_PATH")
+    os.environ["MANGA_PIPELINE_LOCK_PATH"] = str(tmp / "parity_test.lock")
+    try:
+        out_meta = sc.stitch_and_chunk(
+            work_dir=stream_dir,
+            mode="manhwa",
+            chunk_height=2000,
+            overlap=500,
+            keep_full_chunks=True,
+        )
+    finally:
+        if prev_lock_env is None:
+            os.environ.pop("MANGA_PIPELINE_LOCK_PATH", None)
+        else:
+            os.environ["MANGA_PIPELINE_LOCK_PATH"] = prev_lock_env
+
+    expected_windows, expected_stats = sc._compute_gutter_aware_chunk_windows(full_strip, 2000, 500)
+    assert out_meta["gutter_cut_stats"] == expected_stats, (
+        f"Stats mismatch: {out_meta['gutter_cut_stats']} vs {expected_stats}"
+    )
+    actual_windows = [(int(c["y_offset"]), int(c["y_offset"]) + int(c["height"])) for c in out_meta["chunks"]]
+    assert actual_windows == expected_windows, f"Window mismatch: {actual_windows} vs {expected_windows}"
+    for c, (ey0, ey1) in zip(out_meta["chunks"], expected_windows):
+        with Image.open(stream_dir / c["image_path"]) as actual_chunk:
+            ref_crop = full_strip.crop((0, ey0, w, ey1))
+            assert np.array_equal(np.asarray(actual_chunk), np.asarray(ref_crop)), (
+                f"Pixel mismatch in {c['chunk_id']}"
+            )
+            ref_crop.close()
+    full_strip.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="test_phase3.py",
@@ -567,6 +726,7 @@ def main() -> int:
         test_gutter_coordinate_normalization_and_validation(tmp)
         test_global_horizontal_white_margin_autotrim(tmp)
         test_visual_hygiene_6_fixes_ingest_and_crop(tmp)
+        test_ram_guard_os_lock_crash_recovery_and_streaming_parity(tmp)
 
     print(
         "ALL PHASE 3 TESTS PASSED: --help, global horizontal white-margin auto-trim, "
