@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
+import gc
 import json
 import statistics
 import sys
@@ -11,6 +13,8 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+
+from ram_guard import guarded_image_job
 
 # Webtoon PDF strips at 200 DPI routinely exceed Pillow's default 89M-pixel warning limit.
 Image.MAX_IMAGE_PIXELS = None
@@ -89,19 +93,49 @@ def _compute_chunk_windows(total_height: int, chunk_height: int, overlap: int) -
     return windows
 
 
-def _find_clean_gutter_bands(strip: Image.Image, min_band_h: int = 6) -> tuple[list[tuple[int, int]], np.ndarray]:
-    """Identify contiguous clean uniform neutral (white/black/gray) horizontal gutter bands in a vertical strip."""
-    arr = np.asarray(strip.convert("RGB") if strip.mode != "RGB" else strip, dtype=np.uint8)
-    if arr.size == 0:
-        return [], np.zeros(0, dtype=np.float32)
-    h, w = arr.shape[:2]
-    margin_ignore = min(8, max(4, int(round(w * 0.007)))) if w >= 120 else 0
-    core = arr[:, margin_ignore : w - margin_ignore, :] if margin_ignore > 0 else arr
+def _compute_row_stats_for_image(
+    img: Image.Image,
+    block_rows: int = 1024,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute per-row (row_std, row_mean, chroma) in small vertical blocks to keep RAM bounded."""
+    h = img.height
+    w = img.width
+    if h <= 0 or w <= 0:
+        empty = np.zeros(0, dtype=np.float32)
+        return empty, empty, empty
 
-    row_std = core.std(axis=(1, 2)).astype(np.float32)
-    row_mean = core.mean(axis=(1, 2)).astype(np.float32)
+    margin_ignore = min(8, max(4, int(round(w * 0.007)))) if w >= 120 else 0
+    row_std = np.empty(h, dtype=np.float32)
+    row_mean = np.empty(h, dtype=np.float32)
+    chroma = np.empty(h, dtype=np.float32)
+
+    for y0 in range(0, h, block_rows):
+        y1 = min(h, y0 + block_rows)
+        crop = img.crop((0, y0, w, y1))
+        rgb = crop.convert("RGB") if crop.mode != "RGB" else crop
+        arr = np.asarray(rgb, dtype=np.uint8)
+        core = arr[:, margin_ignore : w - margin_ignore, :] if margin_ignore > 0 else arr
+        row_std[y0:y1] = core.std(axis=(1, 2), dtype=np.float64).astype(np.float32)
+        row_mean[y0:y1] = core.mean(axis=(1, 2), dtype=np.float64).astype(np.float32)
+        chroma[y0:y1] = (core.max(axis=2).astype(np.int16) - core.min(axis=2).astype(np.int16)).mean(axis=1)
+        if rgb is not crop:
+            rgb.close()
+        crop.close()
+
+    return row_std, row_mean, chroma
+
+
+def _bands_from_row_stats(
+    row_std: np.ndarray,
+    row_mean: np.ndarray,
+    chroma: np.ndarray,
+    min_band_h: int = 6,
+) -> tuple[list[tuple[int, int]], np.ndarray]:
+    """Identify contiguous clean uniform neutral (white/black/gray) horizontal gutter bands from 1D row stats."""
+    h = len(row_std)
+    if h == 0:
+        return [], np.zeros(0, dtype=np.float32)
     # Reject colorful solid art panels (e.g. orange/blue/red walls) — gutters are white, black, or neutral flat gray
-    chroma = (core.max(axis=2).astype(np.int16) - core.min(axis=2).astype(np.int16)).mean(axis=1)
     is_neutral = (row_mean >= 235.0) | (row_mean <= 25.0) | (chroma <= 14.0)
     uniform = (row_std < 6.5) & is_neutral
 
@@ -118,6 +152,14 @@ def _find_clean_gutter_bands(strip: Image.Image, min_band_h: int = 6) -> tuple[l
             bands.append((i, j))
         i = j
     return bands, row_std
+
+
+def _find_clean_gutter_bands(strip: Image.Image, min_band_h: int = 6) -> tuple[list[tuple[int, int]], np.ndarray]:
+    """Identify contiguous clean uniform neutral (white/black/gray) horizontal gutter bands in a vertical strip."""
+    if strip.width == 0 or strip.height == 0:
+        return [], np.zeros(0, dtype=np.float32)
+    row_std, row_mean, chroma = _compute_row_stats_for_image(strip)
+    return _bands_from_row_stats(row_std, row_mean, chroma, min_band_h=min_band_h)
 
 
 def _snap_to_gutter(
@@ -171,20 +213,20 @@ def _snap_to_gutter(
     return target_y, False, None
 
 
-def _compute_gutter_aware_chunk_windows(
-    strip: Image.Image,
+def _compute_gutter_aware_windows_from_bands(
+    total_height: int,
+    bands: list[tuple[int, int]],
+    row_std: np.ndarray,
     chunk_height: int,
     overlap: int,
 ) -> tuple[list[tuple[int, int]], dict[str, int]]:
-    """Compute [y_start, y_end) chunk windows snapped to clean horizontal gutters so cuts never slice artwork/faces."""
-    total_height = strip.height
+    """Compute [y_start, y_end) chunk windows snapped to clean horizontal gutters from precomputed bands."""
     if total_height <= chunk_height:
-        return [(0, total_height)], {"gutter_bands": 0, "snapped_cuts": 0, "total_cuts": 0}
+        return [(0, total_height)], {"gutter_bands": len(bands), "snapped_cuts": 0, "total_cuts": 0} if bands else {"gutter_bands": 0, "snapped_cuts": 0, "total_cuts": 0}
     step = chunk_height - overlap
     if step <= 0:
         raise ValueError(f"chunk_height ({chunk_height}) must be greater than overlap ({overlap})")
 
-    bands, row_std = _find_clean_gutter_bands(strip, min_band_h=6)
     search_r = min(900, max(200, chunk_height // 4))
     min_ov = max(80, overlap // 2)
 
@@ -254,6 +296,23 @@ def _compute_gutter_aware_chunk_windows(
     }
 
 
+def _compute_gutter_aware_chunk_windows(
+    strip: Image.Image,
+    chunk_height: int,
+    overlap: int,
+) -> tuple[list[tuple[int, int]], dict[str, int]]:
+    """Compute [y_start, y_end) chunk windows snapped to clean horizontal gutters so cuts never slice artwork/faces."""
+    total_height = strip.height
+    if total_height <= chunk_height:
+        return [(0, total_height)], {"gutter_bands": 0, "snapped_cuts": 0, "total_cuts": 0}
+    step = chunk_height - overlap
+    if step <= 0:
+        raise ValueError(f"chunk_height ({chunk_height}) must be greater than overlap ({overlap})")
+
+    bands, row_std = _find_clean_gutter_bands(strip, min_band_h=6)
+    return _compute_gutter_aware_windows_from_bands(total_height, bands, row_std, chunk_height, overlap)
+
+
 def _save_preview_jpeg(
     img: Image.Image,
     out_path: Path,
@@ -267,7 +326,68 @@ def _save_preview_jpeg(
     else:
         preview = img
     preview.save(out_path, format="JPEG", quality=quality, optimize=True)
-    return preview.size
+    size = preview.size
+    if preview is not img:
+        preview.close()
+    return size
+
+
+class _StreamingPageWindowReader:
+    """Bounded-LRU page reader that slices strip windows [y0, y1) without holding full chapter strips in RAM."""
+
+    def __init__(self, work_dir: Path, page_spans: list[dict], norm_width: int, max_cached_pages: int = 2) -> None:
+        self.work_dir = work_dir
+        self.page_spans = page_spans
+        self.norm_width = norm_width
+        self.max_cached_pages = max(1, max_cached_pages)
+        self._cache: OrderedDict[int, Image.Image] = OrderedDict()
+
+    def _get_resized_page(self, span: dict) -> Image.Image:
+        pnum = int(span["page_number"])
+        if pnum in self._cache:
+            self._cache.move_to_end(pnum)
+            return self._cache[pnum]
+
+        src = self.work_dir / span["image_path"]
+        with Image.open(src) as opened:
+            img = opened.convert("RGB")
+        if img.width != self.norm_width:
+            new_h = max(1, round(img.height * self.norm_width / img.width))
+            resized = img.resize((self.norm_width, new_h), Image.Resampling.LANCZOS)
+            img.close()
+            img = resized
+
+        self._cache[pnum] = img
+        while len(self._cache) > self.max_cached_pages:
+            _, evicted = self._cache.popitem(last=False)
+            evicted.close()
+        return img
+
+    def slice_window(self, y0: int, y1: int) -> tuple[Image.Image, list[int]]:
+        """Assemble chunk image for [y0, y1) and return owning source page numbers."""
+        win_h = max(1, y1 - y0)
+        chunk_img = Image.new("RGB", (self.norm_width, win_h))
+        src_pages: list[int] = []
+        for span in self.page_spans:
+            py0 = int(span["y_start"])
+            py1 = int(span["y_end"])
+            if py1 <= y0 or py0 >= y1:
+                continue
+            ov0 = max(y0, py0)
+            ov1 = min(y1, py1)
+            if ov1 <= ov0:
+                continue
+            src_pages.append(int(span["page_number"]))
+            page_img = self._get_resized_page(span)
+            piece = page_img.crop((0, ov0 - py0, self.norm_width, ov1 - py0))
+            chunk_img.paste(piece, (0, ov0 - y0))
+            piece.close()
+        return chunk_img, src_pages
+
+    def close(self) -> None:
+        while self._cache:
+            _, img = self._cache.popitem(last=False)
+            img.close()
 
 
 def stitch_and_chunk(
@@ -312,141 +432,172 @@ def stitch_and_chunk(
     skipped_blank_chunks: list[dict] = []
     page_spans: list[dict] = []
 
-    if mode == "manga":
-        idx = 0
-        for p in kept:
-            src = work_dir / p["image_path"]
-            page_num = int(p["page_number"])
-            with Image.open(src) as img:
-                rgb = img.convert("RGB")
-                w, h = rgb.size
-                page_spans.append(
+    with guarded_image_job("stitch_and_chunk"):
+        if mode == "manga":
+            idx = 0
+            for p in kept:
+                src = work_dir / p["image_path"]
+                page_num = int(p["page_number"])
+                with Image.open(src) as img:
+                    rgb = img.convert("RGB")
+                    try:
+                        w, h = rgb.size
+                        page_spans.append(
+                            {
+                                "page_number": page_num,
+                                "image_path": p["image_path"],
+                                "y_start": 0,
+                                "y_end": h,
+                                "width": w,
+                                "height": h,
+                            }
+                        )
+                        is_blank, blank_reason = _is_blank_spacer_chunk(rgb, uniform_threshold=blank_threshold)
+                        if is_blank:
+                            skipped_blank_chunks.append(
+                                {"page_number": page_num, "y_offset": 0, "height": h, "reason": blank_reason}
+                            )
+                            continue
+                        idx += 1
+                        chunk_rel = f"chunks/chunk_{idx:04d}.png" if keep_full_chunks else None
+                        preview_rel = f"chunks_preview/chunk_{idx:04d}.jpg"
+                        if keep_full_chunks and chunk_rel:
+                            rgb.save(work_dir / chunk_rel, format="PNG")
+                        pw, ph = _save_preview_jpeg(
+                            rgb,
+                            work_dir / preview_rel,
+                            preview_width=preview_width,
+                            quality=preview_quality,
+                        )
+                    finally:
+                        rgb.close()
+                chunks.append(
                     {
-                        "page_number": page_num,
-                        "image_path": p["image_path"],
-                        "y_start": 0,
-                        "y_end": h,
+                        "chunk_id": f"chunk_{idx:04d}",
+                        "index": idx,
+                        "image_path": chunk_rel,
+                        "preview_path": preview_rel,
+                        "y_offset": 0,
                         "width": w,
                         "height": h,
+                        "preview_width": pw,
+                        "preview_height": ph,
+                        "page_number": page_num,
+                        "source_pages": [page_num],
                     }
                 )
-                is_blank, blank_reason = _is_blank_spacer_chunk(rgb, uniform_threshold=blank_threshold)
-                if is_blank:
-                    skipped_blank_chunks.append(
-                        {"page_number": page_num, "y_offset": 0, "height": h, "reason": blank_reason}
+            strip_width = None
+            strip_height = None
+        elif mode == "manhwa":
+            widths = [int(p["width"]) for p in kept]
+            # Default to 1080px when raw pages exceed 1080px unless caller overrides --target-width
+            default_w = min(1080, int(statistics.median(widths))) if max(widths) > 1080 else int(statistics.median(widths))
+            norm_width = target_width if target_width is not None else default_w
+            if norm_width < 64:
+                raise ValueError(f"target_width must be >= 64, got {norm_width}")
+
+            # Pass 1 (low-RAM): scan per-row luminance/chroma statistics page-by-page without holding the strip in RAM
+            std_parts: list[np.ndarray] = []
+            mean_parts: list[np.ndarray] = []
+            chroma_parts: list[np.ndarray] = []
+            total_height = 0
+            for page_idx, p in enumerate(kept, start=1):
+                src = work_dir / p["image_path"]
+                with Image.open(src) as opened:
+                    img = opened.convert("RGB")
+                try:
+                    if img.width != norm_width:
+                        new_h = max(1, round(img.height * norm_width / img.width))
+                        resized = img.resize((norm_width, new_h), Image.Resampling.LANCZOS)
+                        img.close()
+                        img = resized
+                    p_std, p_mean, p_chroma = _compute_row_stats_for_image(img)
+                    std_parts.append(p_std)
+                    mean_parts.append(p_mean)
+                    chroma_parts.append(p_chroma)
+                    y_start = total_height
+                    total_height += img.height
+                    page_num = int(p["page_number"])
+                    page_spans.append(
+                        {
+                            "page_number": page_num,
+                            "image_path": p["image_path"],
+                            "y_start": y_start,
+                            "y_end": total_height,
+                            "width": img.width,
+                            "height": img.height,
+                        }
                     )
-                    continue
-                idx += 1
-                chunk_rel = f"chunks/chunk_{idx:04d}.png" if keep_full_chunks else None
-                preview_rel = f"chunks_preview/chunk_{idx:04d}.jpg"
-                if keep_full_chunks and chunk_rel:
-                    rgb.save(work_dir / chunk_rel, format="PNG")
-                pw, ph = _save_preview_jpeg(
-                    rgb,
-                    work_dir / preview_rel,
-                    preview_width=preview_width,
-                    quality=preview_quality,
-                )
-            chunks.append(
-                {
-                    "chunk_id": f"chunk_{idx:04d}",
-                    "index": idx,
-                    "image_path": chunk_rel,
-                    "preview_path": preview_rel,
-                    "y_offset": 0,
-                    "width": w,
-                    "height": h,
-                    "preview_width": pw,
-                    "preview_height": ph,
-                    "page_number": page_num,
-                    "source_pages": [page_num],
-                }
-            )
-        strip_width = None
-        strip_height = None
-    elif mode == "manhwa":
-        widths = [int(p["width"]) for p in kept]
-        # Default to 1080px when raw pages exceed 1080px unless caller overrides --target-width
-        default_w = min(1080, int(statistics.median(widths))) if max(widths) > 1080 else int(statistics.median(widths))
-        norm_width = target_width if target_width is not None else default_w
-        if norm_width < 64:
-            raise ValueError(f"target_width must be >= 64, got {norm_width}")
+                finally:
+                    img.close()
+                if page_idx % 25 == 0:
+                    gc.collect()
 
-        resized_pages: list[tuple[int, Image.Image]] = []
-        total_height = 0
-        for p in kept:
-            src = work_dir / p["image_path"]
-            img = Image.open(src).convert("RGB")
-            if img.width != norm_width:
-                new_h = max(1, round(img.height * norm_width / img.width))
-                img = img.resize((norm_width, new_h), Image.Resampling.LANCZOS)
-            y_start = total_height
-            total_height += img.height
-            page_num = int(p["page_number"])
-            page_spans.append(
-                {
-                    "page_number": page_num,
-                    "image_path": p["image_path"],
-                    "y_start": y_start,
-                    "y_end": total_height,
-                    "width": img.width,
-                    "height": img.height,
-                }
-            )
-            resized_pages.append((y_start, img))
+            if std_parts:
+                row_std = np.concatenate(std_parts)
+                row_mean = np.concatenate(mean_parts)
+                chroma = np.concatenate(chroma_parts)
+            else:
+                empty = np.zeros(0, dtype=np.float32)
+                row_std, row_mean, chroma = empty, empty, empty
+            std_parts.clear()
+            mean_parts.clear()
+            chroma_parts.clear()
 
-        strip = Image.new("RGB", (norm_width, total_height))
-        for y_start, img in resized_pages:
-            strip.paste(img, (0, y_start))
-            img.close()
+            bands, row_std = _bands_from_row_stats(row_std, row_mean, chroma, min_band_h=6)
+            del row_mean, chroma
+            windows, gutter_cut_stats = _compute_gutter_aware_windows_from_bands(
+                total_height, bands, row_std, chunk_height, overlap
+            )
+            del row_std
+            gc.collect()
 
-        windows, gutter_cut_stats = _compute_gutter_aware_chunk_windows(strip, chunk_height, overlap)
-        idx = 0
-        for win_idx, (y0, y1) in enumerate(windows, start=1):
-            chunk_img = strip.crop((0, y0, norm_width, y1))
-            is_blank, blank_reason = _is_blank_spacer_chunk(chunk_img, uniform_threshold=blank_threshold)
-            if is_blank:
-                skipped_blank_chunks.append(
-                    {"window_index": win_idx, "y_offset": y0, "height": y1 - y0, "reason": blank_reason}
-                )
-                chunk_img.close()
-                continue
-            idx += 1
-            chunk_rel = f"chunks/chunk_{idx:04d}.png" if keep_full_chunks else None
-            preview_rel = f"chunks_preview/chunk_{idx:04d}.jpg"
-            if keep_full_chunks and chunk_rel:
-                chunk_img.save(work_dir / chunk_rel, format="PNG")
-            pw, ph = _save_preview_jpeg(
-                chunk_img,
-                work_dir / preview_rel,
-                preview_width=preview_width,
-                quality=preview_quality,
-            )
-            chunk_img.close()
-            src_pages = [
-                span["page_number"]
-                for span in page_spans
-                if span["y_end"] > y0 and span["y_start"] < y1
-            ]
-            chunks.append(
-                {
-                    "chunk_id": f"chunk_{idx:04d}",
-                    "index": idx,
-                    "image_path": chunk_rel,
-                    "preview_path": preview_rel,
-                    "y_offset": y0,
-                    "width": norm_width,
-                    "height": y1 - y0,
-                    "preview_width": pw,
-                    "preview_height": ph,
-                    "source_pages": src_pages,
-                }
-            )
-        strip.close()
-        strip_width = norm_width
-        strip_height = total_height
-    else:
-        raise ValueError(f"Unsupported mode {mode!r}; expected 'manhwa' or 'manga'")
+            # Pass 2 (low-RAM): slice each gutter-snapped window using a 2-page bounded LRU cache
+            reader = _StreamingPageWindowReader(work_dir, page_spans, norm_width, max_cached_pages=2)
+            idx = 0
+            try:
+                for win_idx, (y0, y1) in enumerate(windows, start=1):
+                    chunk_img, src_pages = reader.slice_window(y0, y1)
+                    try:
+                        is_blank, blank_reason = _is_blank_spacer_chunk(chunk_img, uniform_threshold=blank_threshold)
+                        if is_blank:
+                            skipped_blank_chunks.append(
+                                {"window_index": win_idx, "y_offset": y0, "height": y1 - y0, "reason": blank_reason}
+                            )
+                            continue
+                        idx += 1
+                        chunk_rel = f"chunks/chunk_{idx:04d}.png" if keep_full_chunks else None
+                        preview_rel = f"chunks_preview/chunk_{idx:04d}.jpg"
+                        if keep_full_chunks and chunk_rel:
+                            chunk_img.save(work_dir / chunk_rel, format="PNG")
+                        pw, ph = _save_preview_jpeg(
+                            chunk_img,
+                            work_dir / preview_rel,
+                            preview_width=preview_width,
+                            quality=preview_quality,
+                        )
+                    finally:
+                        chunk_img.close()
+                    chunks.append(
+                        {
+                            "chunk_id": f"chunk_{idx:04d}",
+                            "index": idx,
+                            "image_path": chunk_rel,
+                            "preview_path": preview_rel,
+                            "y_offset": y0,
+                            "width": norm_width,
+                            "height": y1 - y0,
+                            "preview_width": pw,
+                            "preview_height": ph,
+                            "source_pages": src_pages,
+                        }
+                    )
+            finally:
+                reader.close()
+            strip_width = norm_width
+            strip_height = total_height
+        else:
+            raise ValueError(f"Unsupported mode {mode!r}; expected 'manhwa' or 'manga'")
 
     if mode != "manhwa":
         gutter_cut_stats = None
