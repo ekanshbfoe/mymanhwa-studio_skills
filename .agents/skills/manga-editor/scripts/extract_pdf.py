@@ -9,9 +9,12 @@ import json
 import sys
 from pathlib import Path
 
+import gc
 import fitz  # PyMuPDF
 import numpy as np
 from PIL import Image
+
+from ram_guard import guarded_image_job
 
 # Webtoon PDF strips at 200 DPI routinely exceed Pillow's default 89M-pixel warning limit.
 Image.MAX_IMAGE_PIXELS = None
@@ -205,88 +208,96 @@ def extract_pdf(
     matrix = fitz.Matrix(zoom, zoom)
     pages_meta: list[dict] = []
 
-    with fitz.open(pdf_path) as doc:
-        if doc.page_count == 0:
-            raise ValueError(f"PDF has 0 pages: {pdf_path}")
+    with guarded_image_job("extract_pdf"):
+        with fitz.open(pdf_path) as doc:
+            if doc.page_count == 0:
+                raise ValueError(f"PDF has 0 pages: {pdf_path}")
 
-        if auto_trim:
-            trim_info = _compute_global_horizontal_trim(
-                doc,
-                matrix,
-                white_threshold=white_threshold,
-                min_margin_ratio=min_margin_ratio,
-            )
-        else:
-            first_pix = doc.load_page(0).get_pixmap(matrix=matrix, colorspace=fitz.csGRAY, alpha=False)
-            trim_info = {
-                "applied": False,
-                "reason": "disabled",
-                "original_width": first_pix.width,
-                "trimmed_width": first_pix.width,
-                "x_min": 0,
-                "x_max": first_pix.width,
-                "margin_ratio": 0.0,
-                "excluded_banner_pages": [],
-            }
-
-        trimmed_count = 0
-        for idx in range(doc.page_count):
-            page_num = idx + 1
-            page = doc.load_page(idx)
-            pix = page.get_pixmap(matrix=matrix, alpha=False)
-            img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-
-            if trim_info["applied"] and pix.width == trim_info["original_width"]:
-                img = img.crop((trim_info["x_min"], 0, trim_info["x_max"], img.height))
-                trimmed_count += 1
-
-            page_rel = f"pages/page_{page_num:04d}.png"
-            page_file = out_dir / page_rel
-            img.save(page_file, format="PNG")
-
-            # Build compact thumbnail for low-token vision inspection
-            if img.width > thumb_width:
-                t_height = max(1, round(img.height * thumb_width / img.width))
-                thumb = img.resize((thumb_width, t_height), Image.Resampling.LANCZOS)
+            if auto_trim:
+                trim_info = _compute_global_horizontal_trim(
+                    doc,
+                    matrix,
+                    white_threshold=white_threshold,
+                    min_margin_ratio=min_margin_ratio,
+                )
             else:
-                thumb = img
-
-            thumb_rel = f"pages/thumbs/page_{page_num:04d}.jpg"
-            thumb_file = out_dir / thumb_rel
-            thumb.save(thumb_file, format="JPEG", quality=thumb_quality, optimize=True)
-
-            pages_meta.append(
-                {
-                    "page_number": page_num,
-                    "image_path": page_rel,
-                    "thumb_path": thumb_rel,
-                    "width": img.width,
-                    "height": img.height,
-                    "thumb_width": thumb.width,
-                    "thumb_height": thumb.height,
+                first_pix = doc.load_page(0).get_pixmap(matrix=matrix, colorspace=fitz.csGRAY, alpha=False)
+                trim_info = {
+                    "applied": False,
+                    "reason": "disabled",
+                    "original_width": first_pix.width,
+                    "trimmed_width": first_pix.width,
+                    "x_min": 0,
+                    "x_max": first_pix.width,
+                    "margin_ratio": 0.0,
+                    "excluded_banner_pages": [],
                 }
-            )
-            if thumb is not img:
-                thumb.close()
-            img.close()
+                first_pix = None
 
-        trim_info["trimmed_pages"] = trimmed_count
-        if trim_info["applied"]:
-            banner_note = (
-                f", excluded banner pages={trim_info['excluded_banner_pages']}"
-                if trim_info["excluded_banner_pages"]
-                else ""
-            )
-            print(
-                f"Auto-trim: width {trim_info['original_width']}px -> {trim_info['trimmed_width']}px "
-                f"[x_min={trim_info['x_min']}, x_max={trim_info['x_max']}] "
-                f"(margin={trim_info['margin_ratio'] * 100:.1f}%, applied to {trimmed_count}/{len(pages_meta)} pages{banner_note})"
-            )
-        else:
-            print(
-                f"Auto-trim: skipped (original width={trim_info['original_width']}px, "
-                f"margin={trim_info['margin_ratio'] * 100:.1f}%, reason={trim_info['reason']})"
-            )
+            trimmed_count = 0
+            for idx in range(doc.page_count):
+                page_num = idx + 1
+                page = doc.load_page(idx)
+                pix = page.get_pixmap(matrix=matrix, alpha=False)
+                img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                pix_w = pix.width
+                pix = None
+
+                if trim_info["applied"] and pix_w == trim_info["original_width"]:
+                    cropped = img.crop((trim_info["x_min"], 0, trim_info["x_max"], img.height))
+                    img.close()
+                    img = cropped
+                    trimmed_count += 1
+
+                page_rel = f"pages/page_{page_num:04d}.png"
+                page_file = out_dir / page_rel
+                img.save(page_file, format="PNG")
+
+                # Build compact thumbnail for low-token vision inspection
+                if img.width > thumb_width:
+                    t_height = max(1, round(img.height * thumb_width / img.width))
+                    thumb = img.resize((thumb_width, t_height), Image.Resampling.LANCZOS)
+                else:
+                    thumb = img
+
+                thumb_rel = f"pages/thumbs/page_{page_num:04d}.jpg"
+                thumb_file = out_dir / thumb_rel
+                thumb.save(thumb_file, format="JPEG", quality=thumb_quality, optimize=True)
+
+                pages_meta.append(
+                    {
+                        "page_number": page_num,
+                        "image_path": page_rel,
+                        "thumb_path": thumb_rel,
+                        "width": img.width,
+                        "height": img.height,
+                        "thumb_width": thumb.width,
+                        "thumb_height": thumb.height,
+                    }
+                )
+                if thumb is not img:
+                    thumb.close()
+                img.close()
+                if page_num % 25 == 0:
+                    gc.collect()
+
+            trim_info["trimmed_pages"] = trimmed_count
+            if trim_info["applied"]:
+                banner_note = (
+                    f", excluded banner pages={trim_info['excluded_banner_pages']}"
+                    if trim_info["excluded_banner_pages"]
+                    else ""
+                )
+                print(
+                    f"Auto-trim: width {trim_info['original_width']}px -> {trim_info['trimmed_width']}px "
+                    f"[x_min={trim_info['x_min']}, x_max={trim_info['x_max']}] "
+                    f"(margin={trim_info['margin_ratio'] * 100:.1f}%, applied to {trimmed_count}/{len(pages_meta)} pages{banner_note})"
+                )
+            else:
+                print(
+                    f"Auto-trim: skipped (original width={trim_info['original_width']}px, "
+                    f"margin={trim_info['margin_ratio'] * 100:.1f}%, reason={trim_info['reason']})"
+                )
 
     meta = {
         "schema_version": 1,
