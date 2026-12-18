@@ -75,25 +75,28 @@ New series: `python .agents/skills/manga-editor/scripts/init_series.py --slug <s
    `python .agents/skills/manga-editor/scripts/crop_and_prep_16x9.py --work-dir "<work_dir>" --detections "<work_dir>/detections.json" --chapter-number <N> --series-slug "<slug>"`
 4. Build 4x4 curation sheets (`--preset curate`), curate via `@panel-cutter`, save `curation.json`, and run `apply_curation.py --work-dir "<work_dir>" --curation "<work_dir>/curation.json"`.
 
-### Step 3: Story, Storyboard & 3-Tier Memory (Main Chat ONLY)
+### Step 3: Story, Storyboard & 3-Tier Memory (`@story-director`, Sequential Per-Chapter)
 
-Run **directly in the main conversation** (no subagents):
-1. Build 3x2 story sheets: `python .agents/skills/manga-editor/scripts/build_contact_sheets.py --work-dir "<work_dir>" --preset story`.
-2. Read `series/<slug>/series_bible.json`, `story_memory.md`, `chapters/ch_{N-1:04d}/summary.md` (if `N > 1`), `<work_dir>/panels.json` (`gutter_text_before`/`after`), and the style/narration/audio guides.
-3. View `story_sheets/story_*.jpg` with `read_file` in reading order and write `storyboard.json` + `memory_delta.json` following Avni's detailed explanation voice in [narration-rules.md](resources/narration-rules.md) (insider `b_0001` curiosity hook, sticky names within 20–30s, natural spoken Hinglish with zero bookish Hindi/calques, varied dialogue structures, warm dost reactions without over-explaining jokes, subscribe-free curiosity chapter ending, `>= 50%` Devanagari, English loanwords in Latin, zero Romanized Hindi, valid upright presets/transitions/SFX) AND **Panel-First Sync Rules (Strict)**:
-   - **Panel-First Grouping:** Group panels into visual moments FIRST (`1–2` panels per beat by default; `3` panels ONLY for fast action/montage). Whenever a brief setup panel (e.g., shoe, hand, door sliver) precedes a reveal inside one beat, **require `panel_weights`** (e.g. `[0.15, 0.35, 0.50]`) so `phase5b_render_cpu.py` gives the reveal full cue-aligned screen time instead of an equal split.
+Run **sequentially via `@story-director` — one fresh isolated subagent per chapter (`ch_0001` -> `ch_0002` -> `ch_0003`...)** so **zero `story_sheets/` or `sync_audit/` images ever enter the main chat**:
+1. Build 3x2 story sheets before (or inside) the subagent call:
+   `python .agents/skills/manga-editor/scripts/build_contact_sheets.py --work-dir "<work_dir>" --preset story`
+2. Spawn **one fresh `@story-director` subagent for Chapter `N`** (wait for Chapter `N` to commit memory before spawning Chapter `N+1`). Inside `@story-director`, the subagent loads:
+   - Exact guides: [narration-rules.md](resources/narration-rules.md), [visual-style-guide.md](resources/visual-style-guide.md), [audio-sfx-guide.md](resources/audio-sfx-guide.md), and [audio-catalog.json](resources/audio-catalog.json).
+   - 200-chapter-scalable continuity package: `series/<slug>/series_bible.json`, `series/<slug>/story_memory.md`, full summaries of the last 3 chapters (`chapters/ch_{k:04d}/summary.md` / `memory_log.jsonl`), exact **last 6 beats** of `ch_{N-1:04d}/storyboard.json` (text only), and **ONLY the last 1 story contact sheet** of `ch_{N-1:04d}` (`story_sheets/story_*.jpg`, never earlier sheets).
+   - All `<work_dir>/story_sheets/story_*.jpg` and `<work_dir>/panels.json` (`gutter_text_before`/`after`) of Chapter `N`.
+3. Inside `@story-director`, author `storyboard.json` + `memory_delta.json` enforcing Avni's detailed explanation voice (`b_0001` curiosity hook, sticky names within 20–30s, natural spoken Hinglish with zero bookish Hindi/calques, varied dialogue structures, warm dost reactions without over-explaining jokes, subscribe-free curiosity chapter ending, `>= 50%` Devanagari, English loanwords in Latin, zero Romanized Hindi, valid upright presets/transitions/SFX) AND **Panel-First Sync Rules (Strict)**:
+   - **Panel-First Grouping:** Group panels into visual moments FIRST (`1–2` panels per beat by default; `3` panels ONLY for fast action/montage). Whenever a brief setup panel (e.g., shoe, hand, door sliver) precedes a reveal inside one beat, **require `panel_weights`** (e.g. `[0.15, 0.35, 0.50]`) so `phase5b_render_cpu.py` gives the reveal full cue-aligned screen time instead of an equal split. Zero skipped or duplicated panels.
    - **Strict Visual-Boundary Rule:** Each beat's Hindi narration must describe **ONLY** what visibly happens inside its own `panel_ids`—never narrating a reveal, object, or action sitting in the previous or next beat.
-4. **Two-Step Pre-Voiceover Sync Audit Gate (Blocks Kaggle GPU Until Vision Review Approves):**
-   ```bash
-   python .agents/skills/manga-editor/scripts/validate_stage.py --stage storyboard --file "<work_dir>/storyboard.json" --sync-audit
-   ```
-   Visually inspect every generated `sync_audit/sync_audit_*.jpg` sheet via `read_file` to confirm every beat's narration matches its exact displayed panel(s) with zero `±1` beat drift (while status is `PENDING_VISION_REVIEW`, `prepare_kaggle_voice_job.py` blocks GPU packaging/enqueue). Once verified cleanly, approve & commit memory:
-   ```bash
-   python .agents/skills/manga-editor/scripts/validate_stage.py --stage storyboard --file "<work_dir>/storyboard.json" --approve-sync-audit
-   python .agents/skills/manga-editor/scripts/validate_stage.py --stage memory_delta --file "<work_dir>/memory_delta.json"
-   python .agents/skills/manga-editor/scripts/apply_memory_delta.py --series "<slug>" --delta "<work_dir>/memory_delta.json"
-   ```
-5. **Context Hygiene:** Every 2–3 chapters right after `apply_memory_delta.py`, prompt `/compact Keep active series slug only; reload series_bible.json and story_memory.md`.
+4. **Two-Step Pre-Voiceover Sync Audit Gate & Memory Commit (Inside `@story-director`):**
+   - Run `validate_stage.py --stage storyboard --file "<work_dir>/storyboard.json" --panels "<work_dir>/panels.json" --sync-audit` (`PENDING_VISION_REVIEW` blocks Kaggle GPU packaging until approved).
+   - Visually inspect **every** `sync_audit/sync_audit_*.jpg` sheet inside `@story-director` via `read_file` and fix any `±1` beat drift until 100% aligned.
+   - Approve & commit 3-tier memory:
+     ```bash
+     python .agents/skills/manga-editor/scripts/validate_stage.py --stage storyboard --file "<work_dir>/storyboard.json" --panels "<work_dir>/panels.json" --approve-sync-audit
+     python .agents/skills/manga-editor/scripts/validate_stage.py --stage memory_delta --file "<work_dir>/memory_delta.json"
+     python .agents/skills/manga-editor/scripts/apply_memory_delta.py --series "<slug>" --delta "<work_dir>/memory_delta.json"
+     ```
+5. **Main-Chat Receipt:** `@story-director` returns **ONLY a compact 5-line text receipt** (`CHAPTER`, `BEATS_AND_PANELS`, `SYNC_AUDIT`, `MEMORY_DELTA`, `FILES`) to the main chat—never full JSON or images. After Chapter `N` finishes, launch a fresh `@story-director` for Chapter `N+1`.
 
 ### Step 4: Cloud Dual T4 Voiceover (`prepare_kaggle_voice_job.py`)
 
