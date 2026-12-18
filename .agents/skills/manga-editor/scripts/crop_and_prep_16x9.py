@@ -24,6 +24,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from cli_log import emit_cli_result  # noqa: E402
 from ram_guard import guarded_image_job  # noqa: E402
 from schemas import CANVAS_HEIGHT, CANVAS_WIDTH, MAX_UPSCALE, PanelsManifest  # noqa: E402
 
@@ -1125,6 +1126,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also render static 1920x1080 debug frames into panels_16x9/ (disabled by default; Step 6 renders dynamically).",
     )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print full JSON manifest + stats to stdout instead of compact summary.",
+    )
     return parser
 
 
@@ -1148,11 +1154,18 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     st = manifest.get("_stats", {})
-    print(
-        f"OK: Cropped {len(manifest['panels'])} raw panels "
-        f"(raw={st.get('raw_candidates')}, merges={st.get('seam_merges')}, "
-        f"gutters={st.get('gutter_texts_attached')}) into {args.work_dir / 'panels.json'}"
-    )
+    summary = [
+        (
+            f"OK: Cropped {len(manifest['panels'])} raw panels "
+            f"(raw={st.get('raw_candidates')}, merges={st.get('seam_merges')}, "
+            f"gutters={st.get('gutter_texts_attached')}) into {args.work_dir / 'panels.json'}"
+        ),
+        (
+            f"CLEANUP: shaved={st.get('edge_shaved')}, trimmed={st.get('gutter_trimmed')}, "
+            f"splits={st.get('multi_panel_splits')}, filler_dropped={st.get('dropped_filler_count')}"
+        ),
+    ]
+    emit_cli_result(args.work_dir, "crop_and_prep_16x9", manifest, summary, verbose=args.verbose)
     return 0
 
 

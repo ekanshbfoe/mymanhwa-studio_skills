@@ -20,6 +20,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from cli_log import emit_cli_result  # noqa: E402
 from schemas import STAGE_MODELS, normalize_panel_weights  # noqa: E402
 
 
@@ -335,6 +336,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Output directory for sync_audit_*.jpg and sync_audit_report.json (default: <file.parent>/sync_audit).",
     )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print full JSON validation/audit payload to stdout instead of compact summary.",
+    )
     return parser
 
 
@@ -363,6 +369,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {loc}: {err.get('msg')}", file=sys.stderr)
         return 1
 
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "status": "PASS",
+        "stage": args.stage,
+        "model": model_cls.__name__,
+        "file": str(file_path),
+    }
+    summary_lines: list[str] = [f"OK: {file_path} passed '{args.stage}' validation ({model_cls.__name__})."]
+
     if args.stage == "storyboard":
         if args.sync_audit and args.approve_sync_audit:
             print(
@@ -390,10 +405,14 @@ def main(argv: list[str] | None = None) -> int:
             except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
                 print(f"SYNC AUDIT APPROVAL FAILED for {file_path}: {exc}", file=sys.stderr)
                 return 1
-            print(
-                f"SYNC AUDIT APPROVED: {approved['report_path']} flipped to PASS "
-                f"({approved['total_beats']} beats, {approved['total_covered_panels']} panels)."
-            )
+            payload = {**payload, **approved}
+            summary_lines = [
+                (
+                    f"SYNC AUDIT APPROVED: {approved['report_path']} flipped to PASS "
+                    f"({approved['total_beats']} beats, {approved['total_covered_panels']} panels)."
+                ),
+                summary_lines[0],
+            ]
         elif args.sync_audit or args.audit_dir is not None:
             audit_res = generate_sync_audit_sheets(raw, file_path.parent, out_dir, panels_data=panels_data)
             if audit_res["errors"]:
@@ -401,11 +420,15 @@ def main(argv: list[str] | None = None) -> int:
                 for err in audit_res["errors"]:
                     print(f"  - {err}", file=sys.stderr)
                 return 1
-            print(
-                f"SYNC AUDIT PENDING_VISION_REVIEW: {len(audit_res['sheets'])} sheet(s) written to {audit_res['report_path']} "
-                f"({audit_res['total_beats']} beats, {audit_res['total_covered_panels']} panels). "
-                "Inspect sync_audit_*.jpg via read_file before running --approve-sync-audit."
-            )
+            payload = {**payload, **audit_res, "status": audit_res["status"]}
+            summary_lines = [
+                (
+                    f"SYNC AUDIT PENDING_VISION_REVIEW: {len(audit_res['sheets'])} sheet(s) written to {audit_res['report_path']} "
+                    f"({audit_res['total_beats']} beats, {audit_res['total_covered_panels']} panels). "
+                    "Inspect sync_audit_*.jpg via read_file before running --approve-sync-audit."
+                ),
+                summary_lines[0],
+            ]
         else:
             audit_res = audit_storyboard_sync(raw, panels_data=panels_data)
             if audit_res["errors"]:
@@ -413,8 +436,9 @@ def main(argv: list[str] | None = None) -> int:
                 for err in audit_res["errors"]:
                     print(f"  - {err}", file=sys.stderr)
                 return 1
+            payload = {**payload, **audit_res}
 
-    print(f"OK: {file_path} passed '{args.stage}' validation ({model_cls.__name__}).")
+    emit_cli_result(file_path.parent, "validate_stage", payload, summary_lines, verbose=args.verbose)
     return 0
 
 

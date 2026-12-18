@@ -15,6 +15,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from cli_log import emit_cli_result  # noqa: E402
 from schemas import PanelsManifest  # noqa: E402
 
 
@@ -167,6 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--work-dir", required=True, type=Path, help="Chapter working directory containing panels.json.")
     parser.add_argument("--curation", required=True, type=Path, help="JSON file listing dropped panel_ids and optional transfer targets.")
+    parser.add_argument("--verbose", action="store_true", help="Print full JSON report to stdout instead of compact summary.")
     return parser
 
 
@@ -179,10 +181,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    print(
-        f"OK: Applied curation ({report['original_count']} -> {report['final_count']} panels, "
-        f"dropped={report['dropped_count']}, text_transfers={len(report['text_transfers'])})"
-    )
+    summary = [
+        (
+            f"OK: Applied curation ({report['original_count']} -> {report['final_count']} panels, "
+            f"dropped={report['dropped_count']}, text_transfers={len(report['text_transfers'])})"
+        )
+    ]
+    emit_cli_result(args.work_dir, "apply_curation", report, summary, verbose=args.verbose)
     return 0
 
 

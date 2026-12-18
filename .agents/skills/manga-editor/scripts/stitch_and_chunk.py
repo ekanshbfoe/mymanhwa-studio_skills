@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from cli_log import emit_cli_result
 from ram_guard import guarded_image_job
 
 # Webtoon PDF strips at 200 DPI routinely exceed Pillow's default 89M-pixel warning limit.
@@ -679,6 +680,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.985,
         help="Skip uniform solid white/black spacer chunks above this fraction with zero text/art (default: 0.985).",
     )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print full JSON metadata to stdout instead of compact summary.",
+    )
     return parser
 
 
@@ -703,11 +709,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    print(
-        f"OK: Prepared {len(meta['chunks'])} chunks ({meta['mode']} mode, "
-        f"dropped pages={meta['dropped_pages']}, skipped_blank_chunks={meta['skipped_blank_count']}, "
-        f"keep_full_chunks={meta['keep_full_chunks']}) in {args.work_dir}"
-    )
+    summary = [
+        (
+            f"OK: Prepared {len(meta['chunks'])} chunks ({meta['mode']} mode, "
+            f"dropped pages={meta['dropped_pages']}, skipped_blank_chunks={meta['skipped_blank_count']}, "
+            f"keep_full_chunks={meta['keep_full_chunks']}) in {args.work_dir}"
+        ),
+        f"STATS: strip={meta.get('strip_width')}x{meta.get('strip_height')}px | kept_pages={len(meta.get('kept_pages', []))}",
+    ]
+    emit_cli_result(args.work_dir, "stitch_and_chunk", meta, summary, verbose=args.verbose)
     return 0
 
 

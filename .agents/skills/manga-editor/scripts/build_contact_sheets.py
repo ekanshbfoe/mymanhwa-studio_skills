@@ -12,6 +12,12 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from cli_log import emit_cli_result  # noqa: E402
+
 PRESETS: dict[str, dict[str, Any]] = {
     "curate": {
         "cols": 4,
@@ -174,6 +180,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cell-w", type=int, default=None, help="Override cell width in px.")
     parser.add_argument("--cell-h", type=int, default=None, help="Override cell height in px.")
     parser.add_argument("--quality", type=int, default=None, help="Override JPEG quality.")
+    parser.add_argument("--verbose", action="store_true", help="Print full JSON sheet metadata to stdout instead of compact summary.")
     return parser
 
 
@@ -195,10 +202,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     out_dir = args.work_dir / PRESETS[args.preset]["out_subdir"]
-    print(
-        f"OK: Built {len(meta['sheets'])} '{args.preset}' sheets ({meta['grid']}, {meta['sheet_width']}x{meta['sheet_height']}) "
-        f"for {meta['total_panels']} panels in {out_dir}"
-    )
+    summary = [
+        (
+            f"OK: Built {len(meta['sheets'])} '{args.preset}' sheets ({meta['grid']}, {meta['sheet_width']}x{meta['sheet_height']}) "
+            f"for {meta['total_panels']} panels in {out_dir}"
+        )
+    ]
+    emit_cli_result(args.work_dir, "build_contact_sheets", meta, summary, verbose=args.verbose)
     return 0
 
 

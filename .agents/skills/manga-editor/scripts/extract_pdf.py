@@ -14,6 +14,7 @@ import fitz  # PyMuPDF
 import numpy as np
 from PIL import Image
 
+from cli_log import emit_cli_result
 from ram_guard import guarded_image_job
 
 # Webtoon PDF strips at 200 DPI routinely exceed Pillow's default 89M-pixel warning limit.
@@ -288,16 +289,17 @@ def extract_pdf(
                     if trim_info["excluded_banner_pages"]
                     else ""
                 )
-                print(
+                trim_msg = (
                     f"Auto-trim: width {trim_info['original_width']}px -> {trim_info['trimmed_width']}px "
                     f"[x_min={trim_info['x_min']}, x_max={trim_info['x_max']}] "
                     f"(margin={trim_info['margin_ratio'] * 100:.1f}%, applied to {trimmed_count}/{len(pages_meta)} pages{banner_note})"
                 )
             else:
-                print(
+                trim_msg = (
                     f"Auto-trim: skipped (original width={trim_info['original_width']}px, "
                     f"margin={trim_info['margin_ratio'] * 100:.1f}%, reason={trim_info['reason']})"
                 )
+            trim_info["summary"] = trim_msg
 
     meta = {
         "schema_version": 1,
@@ -352,6 +354,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable global horizontal white-margin auto-trim.",
     )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print full JSON metadata to stdout instead of compact summary.",
+    )
     return parser
 
 
@@ -373,7 +380,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    print(f"OK: Extracted {meta['page_count']} pages from {args.pdf} into {args.out_dir}")
+    trim_summary = (meta.get("horizontal_trim") or {}).get("summary", "")
+    summary = [f"OK: Extracted {meta['page_count']} pages from {args.pdf} into {args.out_dir}"]
+    if trim_summary:
+        summary.append(trim_summary)
+    emit_cli_result(args.out_dir, "extract_pdf", meta, summary, verbose=args.verbose)
     return 0
 
 
