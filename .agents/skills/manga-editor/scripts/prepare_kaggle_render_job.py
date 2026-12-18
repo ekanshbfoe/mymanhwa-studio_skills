@@ -32,6 +32,7 @@ SHARED_ASSETS_SLUG = "manga-editor-shared-assets"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from kaggle_io import normalize_kaggle_ref, normalize_kaggle_slug  # noqa: E402
 from prepare_kaggle_voice_job import (  # noqa: E402
     _kaggle_push_dataset_files,
     dataset_exists,
@@ -141,10 +142,11 @@ def sync_shared_assets(
             tar.add(path, arcname=rel)
     tar_bytes = tar_buf.getvalue()
 
-    ds_ref = f"{kaggle_user}/{dataset_slug}" if kaggle_user else dataset_slug
+    ds_slug = normalize_kaggle_slug(dataset_slug)
+    ds_ref = f"{kaggle_user.strip()}/{ds_slug}" if kaggle_user else ds_slug
     meta_bytes = json.dumps(
         {
-            "title": dataset_slug,
+            "title": ds_slug,
             "id": ds_ref,
             "licenses": [{"name": "CC0-1.0"}],
             "isPrivate": True,
@@ -210,8 +212,8 @@ def _auto_detect_shared_dataset(
     if disable:
         return ""
     if explicit_ref.strip():
-        return explicit_ref.strip()
-    cand = f"{kaggle_user}/{SHARED_ASSETS_SLUG}" if kaggle_user else ""
+        return normalize_kaggle_ref(explicit_ref, default_owner=kaggle_user)
+    cand = normalize_kaggle_ref(f"{kaggle_user}/{SHARED_ASSETS_SLUG}") if kaggle_user else ""
     if not cand:
         return ""
     try:
@@ -228,7 +230,7 @@ def cmd_package(args: argparse.Namespace) -> int:
         print("ERROR: --num-chunks must be between 1 and 5", file=sys.stderr)
         return 1
 
-    voice_kernel = (args.voice_kernel or "").strip()
+    voice_kernel = normalize_kaggle_ref(args.voice_kernel, default_owner=args.kaggle_user) if (args.voice_kernel or "").strip() else ""
     required = [
         ("panels-manifest", args.panels_manifest),
         ("storyboard", args.storyboard),
@@ -357,9 +359,12 @@ def cmd_package(args: argparse.Namespace) -> int:
             if WATERMARK_ASSET.is_file():
                 tar.add(WATERMARK_ASSET, arcname="assets/watermark_e.png")
 
-    ds_ref = f"{args.kaggle_user}/{args.dataset_slug}" if args.kaggle_user else args.dataset_slug
+    ds_slug = normalize_kaggle_slug(args.dataset_slug)
+    k_prefix = normalize_kaggle_slug(args.kernel_prefix, max_len=44)
+    owner = (args.kaggle_user or "").strip()
+    ds_ref = f"{owner}/{ds_slug}" if owner else ds_slug
     (ds_dir / "dataset-metadata.json").write_text(
-        json.dumps({"title": args.dataset_slug, "id": ds_ref, "licenses": [{"name": "CC0-1.0"}], "isPrivate": True}, indent=2),
+        json.dumps({"title": ds_slug, "id": ds_ref, "licenses": [{"name": "CC0-1.0"}], "isPrivate": True}, indent=2),
         encoding="utf-8",
     )
 
@@ -373,13 +378,14 @@ def cmd_package(args: argparse.Namespace) -> int:
             p = scripts_dir / f"chunk_{idx}_of_{args.num_chunks}.py"
             p.write_text(_patch_template(tpl_src, "chunk", idx, args.num_chunks, stamp), encoding="utf-8")
             emitted_scripts.append(str(p))
-            c_slug = f"{args.kaggle_user}/{args.kernel_prefix}-c{idx}" if args.kaggle_user else f"{args.kernel_prefix}-c{idx}"
+            c_only = normalize_kaggle_slug(f"{k_prefix}-c{idx}")
+            c_slug = f"{owner}/{c_only}" if owner else c_only
             chunk_slugs.append(c_slug)
             (scripts_dir / f"chunk_{idx}_of_{args.num_chunks}_meta.json").write_text(
                 json.dumps(
                     {
                         "id": c_slug,
-                        "title": c_slug.split("/")[-1],
+                        "title": c_only,
                         "enable_gpu": False,
                         "dataset_sources": chunk_datasets,
                         "kernel_sources": chunk_kernels,
@@ -391,12 +397,13 @@ def cmd_package(args: argparse.Namespace) -> int:
         join_p = scripts_dir / "join_job.py"
         join_p.write_text(_patch_template(tpl_src, "join", 1, args.num_chunks, stamp), encoding="utf-8")
         emitted_scripts.append(str(join_p))
-        j_slug = f"{args.kaggle_user}/{args.kernel_prefix}-join" if args.kaggle_user else f"{args.kernel_prefix}-join"
+        j_only = normalize_kaggle_slug(f"{k_prefix}-join")
+        j_slug = f"{owner}/{j_only}" if owner else j_only
         (scripts_dir / "join_job_meta.json").write_text(
             json.dumps(
                 {
                     "id": j_slug,
-                    "title": j_slug.split("/")[-1],
+                    "title": j_only,
                     "enable_gpu": False,
                     "dataset_sources": chunk_datasets,
                     "kernel_sources": chunk_kernels + chunk_slugs,
@@ -409,12 +416,13 @@ def cmd_package(args: argparse.Namespace) -> int:
         all_p = scripts_dir / "all_in_one.py"
         all_p.write_text(_patch_template(tpl_src, "all", 1, 1, stamp), encoding="utf-8")
         emitted_scripts.append(str(all_p))
-        a_slug = f"{args.kaggle_user}/{args.kernel_prefix}-all" if args.kaggle_user else f"{args.kernel_prefix}-all"
+        a_only = normalize_kaggle_slug(f"{k_prefix}-all")
+        a_slug = f"{owner}/{a_only}" if owner else a_only
         (scripts_dir / "all_in_one_meta.json").write_text(
             json.dumps(
                 {
                     "id": a_slug,
-                    "title": a_slug.split("/")[-1],
+                    "title": a_only,
                     "enable_gpu": False,
                     "dataset_sources": chunk_datasets,
                     "kernel_sources": chunk_kernels,
@@ -461,12 +469,13 @@ def push_render_dataset(
         raise FileNotFoundError(f"job.tar not found: {tar_path}")
     if "/" not in dataset_ref:
         raise ValueError(f"Expected <owner>/<slug> dataset ref, got {dataset_ref!r}")
-    owner, slug = dataset_ref.split("/", 1)
+    norm_ref = normalize_kaggle_ref(dataset_ref)
+    owner, slug = norm_ref.split("/", 1)
     tok = _resolve_kaggle_token(token)
     res = _kaggle_push_dataset_files(owner, slug, {tar_path.name: tar_path}, tok, notes)
     return {
         "status": "uploaded",
-        "dataset_ref": dataset_ref,
+        "dataset_ref": norm_ref,
         "tar_path": str(tar_path),
         "tar_size_mb": round(tar_path.stat().st_size / (1024 * 1024), 2),
         "upload_result": res,
@@ -475,7 +484,7 @@ def push_render_dataset(
 
 def cmd_push_dataset(args: argparse.Namespace) -> int:
     tar_path = args.job_tar
-    ds_ref = args.dataset if "/" in args.dataset else f"{args.kaggle_user}/{args.dataset}"
+    ds_ref = normalize_kaggle_ref(args.dataset, default_owner=args.kaggle_user)
     res = push_render_dataset(tar_path=tar_path, dataset_ref=ds_ref, notes=args.notes, token=args.token)
     print(json.dumps(res, indent=2))
     return 0

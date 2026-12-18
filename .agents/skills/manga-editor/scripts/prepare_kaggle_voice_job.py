@@ -19,6 +19,12 @@ import wave
 import zlib
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from kaggle_io import normalize_kaggle_ref, normalize_kaggle_slug  # noqa: E402
+
 KAGGLE_API = "https://api.kaggle.com/v1"
 ACTIVE_SESSION_STATES = frozenset({"QUEUED", "RUNNING", "CANCEL_REQUESTED"})
 AUTH_DATASET_SLUG = "manga-editor-kaggle-auth"
@@ -128,9 +134,10 @@ def _kaggle_post(service: str, method: str, body: dict, token: str) -> dict:
 
 def dataset_exists(dataset_ref: str, token: str) -> bool:
     """Return True if `<owner>/<slug>` dataset is accessible via Kaggle API."""
-    if not dataset_ref or "/" not in dataset_ref:
+    norm_ref = normalize_kaggle_ref(dataset_ref) if dataset_ref and "/" in dataset_ref else ""
+    if not norm_ref or "/" not in norm_ref:
         return False
-    owner, slug = dataset_ref.split("/", 1)
+    owner, slug = norm_ref.split("/", 1)
     try:
         res = _kaggle_post(
             "datasets.DatasetApiService",
@@ -145,11 +152,12 @@ def dataset_exists(dataset_ref: str, token: str) -> bool:
 
 def get_kernel_session_status(user: str, kernel_slug: str, token: str) -> tuple[str, dict]:
     """Return (normalized_status, raw_payload); HTTP 404 yields ('NONE', {})."""
+    norm_slug = normalize_kaggle_slug(kernel_slug)
     try:
         raw = _kaggle_post(
             "kernels.KernelsApiService",
             "GetKernelSessionStatus",
-            {"userName": user, "kernelSlug": kernel_slug},
+            {"userName": user, "kernelSlug": norm_slug},
             token,
         )
     except urllib.error.HTTPError as exc:
@@ -161,7 +169,7 @@ def get_kernel_session_status(user: str, kernel_slug: str, token: str) -> tuple[
 
 def cmd_guard(args: argparse.Namespace) -> int:
     token = _resolve_kaggle_token(args.token)
-    slug_only = args.kernel_slug.split("/", 1)[-1]
+    slug_only = normalize_kaggle_slug(args.kernel_slug.split("/", 1)[-1])
     user = args.kaggle_user or (args.kernel_slug.split("/", 1)[0] if "/" in args.kernel_slug else "")
     if not user:
         print("ERROR: --kaggle-user is required (or pass owner/slug)", file=sys.stderr)
@@ -185,7 +193,9 @@ def cmd_push(args: argparse.Namespace) -> int:
     if "/" not in full_slug:
         print("ERROR: kernel-metadata.json 'id' must be '<kaggle_user>/<kernel_slug>' for push", file=sys.stderr)
         return 1
-    user, slug_only = full_slug.split("/", 1)
+    user, raw_slug_only = full_slug.split("/", 1)
+    slug_only = normalize_kaggle_slug(raw_slug_only)
+    full_slug = f"{user}/{slug_only}"
     token = _resolve_kaggle_token(args.token)
 
     status, _ = get_kernel_session_status(user, slug_only, token)
@@ -200,13 +210,15 @@ def cmd_push(args: argparse.Namespace) -> int:
         _kaggle_post("kernels.KernelsApiService", "DeleteKernel", {"userName": user, "kernelSlug": slug_only}, token)
         time.sleep(2)
 
-    ds_sources = list(meta.get("dataset_sources", []))
+    ds_sources = [normalize_kaggle_ref(ds) for ds in meta.get("dataset_sources", []) if str(ds).strip()]
     for meta_key in ("cache_dataset", "whisper_cache_dataset", "auth_dataset"):
-        extra_ds = (meta.get(meta_key) or "").strip()
+        raw_extra = (meta.get(meta_key) or "").strip()
+        extra_ds = normalize_kaggle_ref(raw_extra) if raw_extra else ""
         if extra_ds and extra_ds not in ds_sources and dataset_exists(extra_ds, token):
             ds_sources.append(extra_ds)
 
     enable_gpu = bool(meta.get("enable_gpu", True))
+    k_sources = [normalize_kaggle_ref(ks) for ks in meta.get("kernel_sources", []) if str(ks).strip()]
     payload = {
         "slug": full_slug,
         "newTitle": meta.get("title", slug_only),
@@ -219,7 +231,7 @@ def cmd_push(args: argparse.Namespace) -> int:
         "dockerImagePinningType": None,
         "enableInternet": bool(meta.get("enable_internet", True)),
         "datasetDataSources": ds_sources,
-        "kernelDataSources": list(meta.get("kernel_sources", [])),
+        "kernelDataSources": k_sources,
         "competitionDataSources": [],
         "modelDataSources": [],
         "categoryIds": [],
@@ -363,15 +375,17 @@ def cmd_package(args: argparse.Namespace) -> int:
             'POLL_INTERVAL_SECONDS = max(1, int(os.environ.get("POLL_INTERVAL_SECONDS", "30")))',
             f'POLL_INTERVAL_SECONDS = max(1, int(os.environ.get("POLL_INTERVAL_SECONDS", "{args.poll_seconds}")))',
         )
-    if args.queue_dataset:
+    queue_ds_norm = normalize_kaggle_ref(args.queue_dataset) if args.queue_dataset else ""
+    status_ds_norm = normalize_kaggle_ref(args.status_dataset) if args.status_dataset else ""
+    if queue_ds_norm:
         rendered = rendered.replace(
             'QUEUE_DATASET_REF = os.environ.get("QUEUE_DATASET_REF", "").strip()',
-            f'QUEUE_DATASET_REF = os.environ.get("QUEUE_DATASET_REF", "{args.queue_dataset}").strip()',
+            f'QUEUE_DATASET_REF = os.environ.get("QUEUE_DATASET_REF", "{queue_ds_norm}").strip()',
         )
-    if args.status_dataset:
+    if status_ds_norm:
         rendered = rendered.replace(
             'STATUS_DATASET_REF = os.environ.get("STATUS_DATASET_REF", "").strip()',
-            f'STATUS_DATASET_REF = os.environ.get("STATUS_DATASET_REF", "{args.status_dataset}").strip()',
+            f'STATUS_DATASET_REF = os.environ.get("STATUS_DATASET_REF", "{status_ds_norm}").strip()',
         )
     if getattr(args, "dry_synth", False):
         rendered = rendered.replace(
@@ -391,8 +405,9 @@ def cmd_package(args: argparse.Namespace) -> int:
             json.dumps(sb_item, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
-    owner_slug = args.kaggle_user or "oceanhave"
-    datasets = list(args.dataset_sources or [f"{owner_slug}/jumbo-speechcpp-cuda75"])
+    owner_slug = (args.kaggle_user or "oceanhave").strip()
+    raw_datasets = list(args.dataset_sources or [f"{owner_slug}/jumbo-speechcpp-cuda75"])
+    datasets = [normalize_kaggle_ref(d, default_owner=owner_slug) for d in raw_datasets if str(d).strip()]
     tok_for_lookup: str | None = None
     try:
         tok_for_lookup = _resolve_kaggle_token(args.token)
@@ -402,7 +417,8 @@ def cmd_package(args: argparse.Namespace) -> int:
     cache_ds = ""
     whisper_cache_ds = ""
     if not args.no_cache:
-        cache_ds = (args.cache_dataset or f"{owner_slug}/{CACHE_DATASET_SLUG}").strip()
+        raw_cache = (args.cache_dataset or f"{owner_slug}/{CACHE_DATASET_SLUG}").strip()
+        cache_ds = normalize_kaggle_ref(raw_cache, default_owner=owner_slug)
         if args.cache_dataset:
             if cache_ds not in datasets:
                 datasets.append(cache_ds)
@@ -410,7 +426,8 @@ def cmd_package(args: argparse.Namespace) -> int:
             datasets.append(cache_ds)
 
         whisper_cache_arg = getattr(args, "whisper_cache_dataset", "")
-        whisper_cache_ds = (whisper_cache_arg or f"{owner_slug}/{WHISPER_CACHE_DATASET_SLUG}").strip()
+        raw_whisper = (whisper_cache_arg or f"{owner_slug}/{WHISPER_CACHE_DATASET_SLUG}").strip()
+        whisper_cache_ds = normalize_kaggle_ref(raw_whisper, default_owner=owner_slug)
         if whisper_cache_arg:
             if whisper_cache_ds not in datasets:
                 datasets.append(whisper_cache_ds)
@@ -419,17 +436,19 @@ def cmd_package(args: argparse.Namespace) -> int:
 
     auth_ds = ""
     if not getattr(args, "no_auth", False):
-        auth_ds = (getattr(args, "auth_dataset", "") or f"{owner_slug}/{AUTH_DATASET_SLUG}").strip()
+        raw_auth = (getattr(args, "auth_dataset", "") or f"{owner_slug}/{AUTH_DATASET_SLUG}").strip()
+        auth_ds = normalize_kaggle_ref(raw_auth, default_owner=owner_slug)
         if getattr(args, "auth_dataset", ""):
             if auth_ds not in datasets:
                 datasets.append(auth_ds)
         elif tok_for_lookup and dataset_exists(auth_ds, tok_for_lookup) and auth_ds not in datasets:
             datasets.append(auth_ds)
 
+    kernel_slug = normalize_kaggle_slug(args.kernel_slug)
     enable_gpu = not getattr(args, "no_gpu", False)
     metadata = {
-        "id": f"{args.kaggle_user}/{args.kernel_slug}" if args.kaggle_user else args.kernel_slug,
-        "title": args.kernel_slug,
+        "id": f"{args.kaggle_user.strip()}/{kernel_slug}" if args.kaggle_user else kernel_slug,
+        "title": kernel_slug,
         "code_file": "phase5a_voiceover_job.py",
         "language": "python",
         "kernel_type": "script",
@@ -594,6 +613,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _kaggle_download_file(owner: str, slug: str, file_name: str, token: str) -> bytes | None:
+    slug = normalize_kaggle_slug(slug)
     req = urllib.request.Request(
         f"{KAGGLE_API}/datasets.DatasetApiService/DownloadDataset",
         data=json.dumps({"ownerSlug": owner, "datasetSlug": slug, "fileName": file_name, "raw": True}).encode("utf-8"),
@@ -662,6 +682,7 @@ def _kaggle_push_dataset_files(
     token: str,
     notes: str,
 ) -> dict:
+    slug = normalize_kaggle_slug(slug)
     tokens = []
     curl_bin = shutil.which("curl.exe") or shutil.which("curl")
     with tempfile.TemporaryDirectory(prefix="kaggle_blob_") as td:
@@ -746,7 +767,8 @@ def enqueue_storyboard(
     if not queue_dataset or "/" not in queue_dataset:
         raise RuntimeError("Pass --transport-dir or --queue-dataset <owner>/<slug>")
     tok = _resolve_kaggle_token(token)
-    owner, slug = queue_dataset.split("/", 1)
+    norm_q_ds = normalize_kaggle_ref(queue_dataset)
+    owner, slug = norm_q_ds.split("/", 1)
     raw_q = _kaggle_download_file(owner, slug, "queue.json", tok)
     q_data = json.loads(raw_q.decode("utf-8-sig")) if raw_q else {"schema_version": 1, "chapters": []}
     file_map: dict[str, bytes] = {}
@@ -827,7 +849,8 @@ def read_two_way_status(
     if not status_dataset or "/" not in status_dataset:
         raise RuntimeError("Pass --transport-dir or --status-dataset <owner>/<slug>")
     tok = _resolve_kaggle_token(token)
-    owner, slug = status_dataset.split("/", 1)
+    norm_st_ds = normalize_kaggle_ref(status_dataset)
+    owner, slug = norm_st_ds.split("/", 1)
     raw = _kaggle_download_file(owner, slug, "status.json", tok)
     if not raw:
         return {"session_state": "unknown", "event": "not_ready", "chapters": {}, "pulled": []}
@@ -856,7 +879,7 @@ def sync_auth_dataset(
     """Upload local Kaggle access_token once to a strictly private Kaggle Dataset."""
     tok = _resolve_kaggle_token(token, access_token_path=access_token_path)
     owner = (kaggle_user or "oceanhave").strip()
-    slug = (dataset_slug or AUTH_DATASET_SLUG).strip()
+    slug = normalize_kaggle_slug(dataset_slug or AUTH_DATASET_SLUG)
     res = _kaggle_push_dataset_files(
         owner,
         slug,

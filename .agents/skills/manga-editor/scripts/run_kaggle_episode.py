@@ -23,6 +23,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from kaggle_io import normalize_kaggle_ref, normalize_kaggle_slug  # noqa: E402
 from prepare_kaggle_render_job import (  # noqa: E402
     SHARED_ASSETS_SLUG,
     main as render_job_main,
@@ -84,11 +85,9 @@ def atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
-def sanitize_kaggle_slug(raw: str, max_len: int = 48) -> str:
+def sanitize_kaggle_slug(raw: str, max_len: int = 50) -> str:
     """Normalize a string into a valid lowercase Kaggle slug (`[a-z0-9-]+`)."""
-    cleaned = re.sub(r"[^a-z0-9-]+", "-", raw.lower()).strip("-")
-    cleaned = re.sub(r"-{2,}", "-", cleaned)
-    return (cleaned or "job")[:max_len].strip("-")
+    return normalize_kaggle_slug(raw, max_len=max_len)
 
 
 def parse_chapters_arg(spec: str) -> list[str]:
@@ -242,15 +241,18 @@ class KaggleClient:
                 raise
 
     def dataset_exists(self, dataset_ref: str) -> bool:
-        return bool(self._call_with_backoff(f"dataset_exists({dataset_ref})", lambda: dataset_exists(dataset_ref, self.token)))
+        norm_ref = normalize_kaggle_ref(dataset_ref, default_owner=self.kaggle_user)
+        return bool(self._call_with_backoff(f"dataset_exists({norm_ref})", lambda: dataset_exists(norm_ref, self.token)))
 
     def get_kernel_status(self, user: str, slug: str) -> tuple[str, dict]:
+        norm_slug = normalize_kaggle_slug(slug)
+
         def _run() -> tuple[str, dict]:
             try:
                 raw = _kaggle_post(
                     "kernels.KernelsApiService",
                     "GetKernelSessionStatus",
-                    {"userName": user, "kernelSlug": slug},
+                    {"userName": user, "kernelSlug": norm_slug},
                     self.token,
                 )
             except urllib.error.HTTPError as exc:
@@ -259,12 +261,13 @@ class KaggleClient:
                 raise
             return normalize_session_status(raw), raw
 
-        return self._call_with_backoff(f"status({user}/{slug})", _run)
+        return self._call_with_backoff(f"status({user}/{norm_slug})", _run)
 
     def push_dataset_tar(self, tar_path: Path, dataset_ref: str, notes: str) -> dict:
+        norm_ref = normalize_kaggle_ref(dataset_ref, default_owner=self.kaggle_user)
         res = self._call_with_backoff(
-            f"push_dataset({dataset_ref})",
-            lambda: push_render_dataset(tar_path=tar_path, dataset_ref=dataset_ref, notes=notes, token=self.token),
+            f"push_dataset({norm_ref})",
+            lambda: push_render_dataset(tar_path=tar_path, dataset_ref=norm_ref, notes=notes, token=self.token),
         )
         if self.dataset_settle_s > 0:
             time.sleep(self.dataset_settle_s)
@@ -272,8 +275,22 @@ class KaggleClient:
 
     def push_kernel(self, payload: dict[str, Any], prop_retries: int = 3) -> dict[str, Any]:
         """Push a kernel safely: never duplicates QUEUED/RUNNING sessions, handles 429 + dataset propagation."""
-        full_slug = str(payload["slug"])
+        norm_payload = dict(payload)
+        full_slug = normalize_kaggle_ref(str(norm_payload["slug"]), default_owner=self.kaggle_user)
+        norm_payload["slug"] = full_slug
         user, slug_only = full_slug.split("/", 1) if "/" in full_slug else (self.kaggle_user, full_slug)
+        if "datasetDataSources" in norm_payload:
+            norm_payload["datasetDataSources"] = [
+                normalize_kaggle_ref(str(ds), default_owner=self.kaggle_user)
+                for ds in (norm_payload.get("datasetDataSources") or [])
+                if str(ds).strip()
+            ]
+        if "kernelDataSources" in norm_payload:
+            norm_payload["kernelDataSources"] = [
+                normalize_kaggle_ref(str(ks), default_owner=self.kaggle_user)
+                for ks in (norm_payload.get("kernelDataSources") or [])
+                if str(ks).strip()
+            ]
 
         cur_status, _ = self.get_kernel_status(user, slug_only)
         if cur_status in ACTIVE_SESSION_STATES:
@@ -284,7 +301,7 @@ class KaggleClient:
             try:
                 res = self._call_with_backoff(
                     f"SaveKernel({full_slug})",
-                    lambda: _kaggle_post("kernels.KernelsApiService", "SaveKernel", payload, self.token),
+                    lambda: _kaggle_post("kernels.KernelsApiService", "SaveKernel", norm_payload, self.token),
                 )
             except Exception as exc:
                 last_err = exc
@@ -315,9 +332,11 @@ class KaggleClient:
 
     def cancel_kernel(self, user: str, slug: str) -> None:
         """Best-effort cancel/delete for a watchdog-expired kernel session."""
+        norm_slug = normalize_kaggle_slug(slug)
+
         def _cancel() -> None:
             try:
-                status, raw = self.get_kernel_status(user, slug)
+                status, raw = self.get_kernel_status(user, norm_slug)
             except Exception:
                 return
             if status not in ACTIVE_SESSION_STATES:
@@ -338,25 +357,26 @@ class KaggleClient:
                 _kaggle_post(
                     "kernels.KernelsApiService",
                     "DeleteKernel",
-                    {"userName": user, "kernelSlug": slug},
+                    {"userName": user, "kernelSlug": norm_slug},
                     self.token,
                 )
             except Exception:
                 pass
 
-        self._call_with_backoff(f"cancel({user}/{slug})", _cancel)
+        self._call_with_backoff(f"cancel({user}/{norm_slug})", _cancel)
 
     def list_outputs_and_log(self, user: str, slug: str) -> tuple[list[dict[str, str]], str]:
         """Paginate ListKernelSessionOutput and return (files, formatted_log)."""
+        norm_slug = normalize_kaggle_slug(slug)
         files: list[dict[str, str]] = []
         log_text = ""
         page_token: str | None = None
         while True:
-            body: dict[str, Any] = {"userName": user, "kernelSlug": slug, "pageSize": 100}
+            body: dict[str, Any] = {"userName": user, "kernelSlug": norm_slug, "pageSize": 100}
             if page_token:
                 body["pageToken"] = page_token
             res = self._call_with_backoff(
-                f"ListKernelSessionOutput({user}/{slug})",
+                f"ListKernelSessionOutput({user}/{norm_slug})",
                 lambda b=body: _kaggle_post("kernels.KernelsApiService", "ListKernelSessionOutput", b, self.token),
             )
             if not log_text and res.get("log"):
@@ -410,9 +430,10 @@ class KaggleClient:
 
 def _slug_with_attempt(base_slug: str, attempt: int) -> str:
     if attempt <= 0:
-        return sanitize_kaggle_slug(base_slug, max_len=48)
+        return normalize_kaggle_slug(base_slug, max_len=50)
     suffix = f"-r{attempt}"
-    return sanitize_kaggle_slug(base_slug, max_len=48 - len(suffix)) + suffix
+    prefix = normalize_kaggle_slug(base_slug, max_len=50 - len(suffix))
+    return normalize_kaggle_slug(f"{prefix}{suffix}", max_len=50)
 
 
 def _split_user_slug(full_or_short: str, default_user: str) -> tuple[str, str]:
@@ -425,15 +446,19 @@ def _split_user_slug(full_or_short: str, default_user: str) -> tuple[str, str]:
 def _build_kernel_payload_from_voice_pkg(pkg_dir: Path, override_slug: str, kaggle_user: str, enable_gpu: bool) -> dict[str, Any]:
     meta = json.loads((pkg_dir / "kernel-metadata.json").read_text(encoding="utf-8-sig"))
     script_text = (pkg_dir / "phase5a_voiceover_job.py").read_text(encoding="utf-8")
-    ds_sources = list(meta.get("dataset_sources", []))
-    for key in ("cache_dataset", "auth_dataset"):
+    ds_sources = [normalize_kaggle_ref(str(d), default_owner=kaggle_user) for d in meta.get("dataset_sources", []) if str(d).strip()]
+    for key in ("cache_dataset", "whisper_cache_dataset", "auth_dataset"):
         extra = (meta.get(key) or "").strip()
-        if extra and extra not in ds_sources:
-            ds_sources.append(extra)
-    full_slug = f"{kaggle_user}/{override_slug}"
+        if extra:
+            norm_extra = normalize_kaggle_ref(extra, default_owner=kaggle_user)
+            if norm_extra not in ds_sources:
+                ds_sources.append(norm_extra)
+    norm_slug = normalize_kaggle_slug(override_slug)
+    full_slug = f"{kaggle_user}/{norm_slug}"
+    k_sources = [normalize_kaggle_ref(str(k), default_owner=kaggle_user) for k in meta.get("kernel_sources", []) if str(k).strip()]
     payload: dict[str, Any] = {
         "slug": full_slug,
-        "newTitle": override_slug,
+        "newTitle": norm_slug,
         "text": script_text,
         "language": "python",
         "kernelType": "script",
@@ -443,7 +468,7 @@ def _build_kernel_payload_from_voice_pkg(pkg_dir: Path, override_slug: str, kagg
         "dockerImagePinningType": None,
         "enableInternet": True,
         "datasetDataSources": ds_sources,
-        "kernelDataSources": list(meta.get("kernel_sources", [])),
+        "kernelDataSources": k_sources,
         "competitionDataSources": [],
         "modelDataSources": [],
         "categoryIds": [],
@@ -461,11 +486,14 @@ def _build_kernel_payload_from_render_meta(
     override_kernel_sources: list[str] | None = None,
 ) -> dict[str, Any]:
     meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
-    full_slug = f"{kaggle_user}/{override_slug}"
-    k_sources = override_kernel_sources if override_kernel_sources is not None else list(meta.get("kernel_sources", []))
+    norm_slug = normalize_kaggle_slug(override_slug)
+    full_slug = f"{kaggle_user}/{norm_slug}"
+    raw_k_sources = override_kernel_sources if override_kernel_sources is not None else list(meta.get("kernel_sources", []))
+    k_sources = [normalize_kaggle_ref(str(k), default_owner=kaggle_user) for k in raw_k_sources if str(k).strip()]
+    ds_sources = [normalize_kaggle_ref(str(d), default_owner=kaggle_user) for d in meta.get("dataset_sources", []) if str(d).strip()]
     return {
         "slug": full_slug,
-        "newTitle": override_slug,
+        "newTitle": norm_slug,
         "text": script_path.read_text(encoding="utf-8"),
         "language": "python",
         "kernelType": "script",
@@ -474,7 +502,7 @@ def _build_kernel_payload_from_render_meta(
         "enableTpu": False,
         "dockerImagePinningType": None,
         "enableInternet": True,
-        "datasetDataSources": list(meta.get("dataset_sources", [])),
+        "datasetDataSources": ds_sources,
         "kernelDataSources": k_sources,
         "competitionDataSources": [],
         "modelDataSources": [],
@@ -545,7 +573,7 @@ class EpisodeOrchestrator:
 
         self.series_dir = series_dir.resolve()
         self.chapters = chapters
-        self.episode_slug = sanitize_kaggle_slug(episode_slug, max_len=24)
+        self.episode_slug = normalize_kaggle_slug(episode_slug, max_len=24)
         self.kaggle_user = kaggle_user
         self.voice_batch_size = voice_batch_size
         self.max_gpu = max_gpu
@@ -598,10 +626,10 @@ class EpisodeOrchestrator:
                 raise RuntimeError(f"Pre-flight sync-audit gate refused {ch_id}: {gate_err}")
 
         required_datasets = [
-            f"{self.kaggle_user}/{SPEECHCPP_DATASET_SLUG}",
-            f"{self.kaggle_user}/{AUTH_DATASET_SLUG}",
-            f"{self.kaggle_user}/{CACHE_DATASET_SLUG}",
-            f"{self.kaggle_user}/{SHARED_ASSETS_SLUG}",
+            normalize_kaggle_ref(f"{self.kaggle_user}/{SPEECHCPP_DATASET_SLUG}"),
+            normalize_kaggle_ref(f"{self.kaggle_user}/{AUTH_DATASET_SLUG}"),
+            normalize_kaggle_ref(f"{self.kaggle_user}/{CACHE_DATASET_SLUG}"),
+            normalize_kaggle_ref(f"{self.kaggle_user}/{SHARED_ASSETS_SLUG}"),
         ]
         missing = [ds for ds in required_datasets if not self.client.dataset_exists(ds)]
         if missing:
