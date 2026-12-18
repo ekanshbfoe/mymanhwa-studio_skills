@@ -49,7 +49,7 @@ Invoke scripts deterministically (`run_script` / `python .agents/skills/manga-ed
 | `apply_memory_delta.py` | Update `series_bible.json` & 3-tier memory | `--series --delta` |
 | `prepare_kaggle_voice_job.py` | Manual/debug Phase 5A TTS packager/guard/push/verify | `[package\|guard\|push\|enqueue\|status\|sync-auth\|verify]` |
 | `prepare_kaggle_render_job.py` | Sync shared assets + manual/debug WebP CPU render packager | `[sync-assets\|package\|push-dataset\|verify]` |
-| `run_kaggle_episode.py` | Default 3-lane parallel Kaggle orchestrator (GPU voice + 5x CPU render + QA) | `--series-dir --chapters [--episode-slug] [--resume]` |
+| `run_kaggle_episode.py` | Default 3-lane parallel Kaggle orchestrator (GPU voice + 5x CPU render + QA) | `--series-dir --chapters [--episode-slug] [--num-chunks auto\|1..5] [--resume]` |
 | `assemble_episode.py` | Lossless merge + single color-matched outro + timestamps | `--series-dir --range --out [--episode] [--badge]` |
 | `qa_video.py` | Check 1080p, sync, LUFS, 6 frames & memory gate | `--video --timeline --series-dir --out-dir` |
 | `fetch_series_art.py` | 3-tier peak art lookup (AniList/web/local) | `--title --out-dir [--series-dir] [--panels-dir]` |
@@ -109,11 +109,11 @@ Run **sequentially via `@story-director` — one fresh isolated subagent per cha
    - Run `cache_drama3_model_cpu.py` once on Kaggle CPU (`<user>/manga-editor-drama3-cache`).
    - Sync BGM/SFX + `watermark_e.png` once: `python .agents/skills/manga-editor/scripts/prepare_kaggle_render_job.py sync-assets --kaggle-user "<kaggle_user>"` (`<user>/manga-editor-shared-assets`).
 2. **Default Orchestrated Run (Recommended — Replaces Manual Polling Loops):**
-   Launch `run_kaggle_episode.py` once in the background; it verifies sync-audit approvals fail-fast, persists atomic crash-safe state (`kaggle_episode_state.json`), batches voiceovers (`<= 2` concurrent Dual T4 GPUs, `80m` watchdog with auto-split on timeout), immediately streams verified chapters across `<= 5` concurrent Kaggle CPU render chunks + `join` (`-15 LUFS`, top-right `え`, **no outro baked in**), and runs `qa_video.py` non-blockingly as each `chapter_clean.mp4` completes:
+   Launch `run_kaggle_episode.py` once in the background; it verifies sync-audit approvals fail-fast, persists atomic crash-safe state (`kaggle_episode_state.json`), batches voiceovers (`<= 2` concurrent Dual T4 GPUs, `80m` watchdog with auto-split on timeout), automatically picks smart `--num-chunks auto` (`1` ch -> `5` chunks, `2` ch -> `2` chunks, `>=3` ch -> `1` `MODE="all"` kernel per chapter with isolated normalized dataset slugs) across `<= 5` concurrent Kaggle CPU render slots (`-15 LUFS`, top-right `え`, **no outro baked in**), and runs `qa_video.py` non-blockingly as each `chapter_clean.mp4` completes:
    ```bash
    python .agents/skills/manga-editor/scripts/run_kaggle_episode.py --series-dir "series/<slug>" --chapters ch_0001..ch_0012 --kaggle-user "<kaggle_user>"
    ```
-   Pass `--resume` after any interruption to recover in-flight GPU/CPU kernels with zero duplicate pushes (saves logs to `series/<slug>/logs/`).
+   Pass `--num-chunks 1..5` to override `auto`, or `--resume` after any interruption to recover in-flight GPU/CPU kernels with zero duplicate pushes (saves logs to `series/<slug>/logs/`).
 3. **Manual / Debug Fallback (`prepare_kaggle_voice_job.py` + `prepare_kaggle_render_job.py`):**
    - Single-batch manual voiceover: `prepare_kaggle_voice_job.py package --storyboards ...` (supports `--hold-seconds 300` + `enqueue` + Option A lightweight `status.json` pings), `guard` / `push`, download `outputs/ch_NNNN/{voice.wav,timeline.json,report.json}` + `outro_signoff.wav` (skip `beats/*.wav`), and `verify`.
    - Single-chapter manual render: `prepare_kaggle_render_job.py package --panel-codec webp --voice-kernel "<kaggle_user>/<voice_slug>" --num-chunks 5`, `push-dataset`, run `chunk_1_of_5.py`..`chunk_5_of_5.py` + `join_job.py` (`enableGpu=false`), save `chapter_clean.mp4`, and `verify`.

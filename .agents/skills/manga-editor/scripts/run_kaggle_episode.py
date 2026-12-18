@@ -508,6 +508,24 @@ def _match_chapter_voice_files(
     return mapped
 
 
+def resolve_num_chunks(spec: str | int | None, num_chapters: int) -> int:
+    """Resolve `--num-chunks` (`auto` -> 1ch:5, 2ch:2, >=3ch:1; or explicit integer 1..5)."""
+    raw = "auto" if spec is None else str(spec).strip().lower()
+    if not raw or raw == "auto":
+        if num_chapters <= 1:
+            return 5
+        if num_chapters == 2:
+            return 2
+        return 1
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"--num-chunks must be 'auto' or an integer 1..5, got {spec!r}") from exc
+    if not (1 <= val <= 5):
+        raise ValueError(f"--num-chunks must be between 1 and 5, got {val}")
+    return val
+
+
 class EpisodeOrchestrator:
     """Stateful 3-lane parallel Kaggle orchestrator (Voice -> Render -> QA)."""
 
@@ -520,7 +538,7 @@ class EpisodeOrchestrator:
         voice_batch_size: int = 3,
         max_gpu: int = 2,
         max_cpu: int = 5,
-        num_chunks: int = 5,
+        num_chunks: int | str = "auto",
         poll_seconds: float = 30.0,
         gpu_watchdog_minutes: float = 85.0,
         cpu_watchdog_minutes: float = 30.0,
@@ -535,8 +553,7 @@ class EpisodeOrchestrator:
         render_verifier: Any = None,
         download_retries: int = 4,
     ) -> None:
-        if not (1 <= num_chunks <= 5):
-            raise ValueError("--num-chunks must be between 1 and 5")
+        resolved_chunks = resolve_num_chunks(num_chunks, len(chapters))
         if voice_batch_size < 1 or max_gpu < 1 or max_cpu < 1:
             raise ValueError("Concurrency and batch size limits must be >= 1")
 
@@ -547,7 +564,7 @@ class EpisodeOrchestrator:
         self.voice_batch_size = voice_batch_size
         self.max_gpu = max_gpu
         self.max_cpu = max_cpu
-        self.num_chunks = num_chunks
+        self.num_chunks = resolved_chunks
         self.poll_seconds = poll_seconds
         self.gpu_watchdog_s = gpu_watchdog_minutes * 60.0
         self.cpu_watchdog_s = cpu_watchdog_minutes * 60.0
@@ -1415,7 +1432,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--voice-batch-size", type=int, default=3, help="Chapters per GPU voice batch (default: 3).")
     p.add_argument("--max-gpu", type=int, default=2, help="Max concurrent GPU notebooks (default: 2).")
     p.add_argument("--max-cpu", type=int, default=5, help="Max concurrent CPU render notebooks across all chapters (default: 5).")
-    p.add_argument("--num-chunks", type=int, default=5, help="CPU chunks per chapter, 1..5 (default: 5).")
+    p.add_argument(
+        "--num-chunks",
+        default="auto",
+        help="CPU chunks per chapter: 'auto' (1ch->5, 2ch->2, >=3ch->1) or 1..5 (default: auto).",
+    )
     p.add_argument("--poll-seconds", type=float, default=30.0, help="Status polling interval in seconds (default: 30).")
     p.add_argument("--gpu-watchdog-minutes", type=float, default=85.0, help="GPU kernel timeout in minutes (default: 85).")
     p.add_argument("--cpu-watchdog-minutes", type=float, default=30.0, help="CPU kernel timeout in minutes (default: 30).")
