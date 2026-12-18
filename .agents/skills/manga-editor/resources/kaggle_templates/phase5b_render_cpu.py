@@ -694,7 +694,7 @@ def _paste_transformed_sprite(
 
 
 def _draw_hud_popup(canvas: Image.Image, text: str, position: str, accent_hex: str, t_norm: float) -> None:
-    """Render glowing RPG system-window HUD popup over the frame."""
+    """Render glowing RPG system-window HUD popup onto a small ROI (supports RGB & RGBA canvases)."""
     alpha_env = min(1.0, t_norm / 0.12) * min(1.0, (1.0 - t_norm) / 0.12) if t_norm < 1.0 else 0.0
     if alpha_env <= 0.02:
         return
@@ -702,15 +702,39 @@ def _draw_hud_popup(canvas: Image.Image, text: str, position: str, accent_hex: s
     g = int(accent_hex[3:5], 16)
     b = int(accent_hex[5:7], 16)
     font = _load_font(30)
-    overlay = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
     box_w = min(1160, max(540, len(text) * 20 + 96))
     box_h = 84
     bx0 = (CANVAS_W - box_w) // 2
     by0 = 64 if position == "top" else (CANVAS_H - box_h - 64 if position == "bottom" else (CANVAS_H - box_h) // 2)
-    draw.rounded_rectangle([bx0, by0, bx0 + box_w, by0 + box_h], radius=10, fill=(10, 16, 26, int(215 * alpha_env)), outline=(r, g, b, int(240 * alpha_env)), width=3)
-    draw.text((bx0 + box_w // 2, by0 + box_h // 2), text, fill=(242, 248, 255, int(255 * alpha_env)), font=font, anchor="mm")
-    canvas.alpha_composite(overlay)
+    rx0 = max(0, bx0 - 4)
+    ry0 = max(0, by0 - 4)
+    rx1 = min(CANVAS_W, bx0 + box_w + 4)
+    ry1 = min(CANVAS_H, by0 + box_h + 4)
+    roi = canvas.crop((rx0, ry0, rx1, ry1))
+    roi_rgba = roi if roi.mode == "RGBA" else roi.convert("RGBA")
+    overlay = Image.new("RGBA", roi_rgba.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    lx0 = bx0 - rx0
+    ly0 = by0 - ry0
+    draw.rounded_rectangle(
+        [lx0, ly0, lx0 + box_w, ly0 + box_h],
+        radius=10,
+        fill=(10, 16, 26, int(215 * alpha_env)),
+        outline=(r, g, b, int(240 * alpha_env)),
+        width=3,
+    )
+    draw.text(
+        (lx0 + box_w // 2, ly0 + box_h // 2),
+        text,
+        fill=(242, 248, 255, int(255 * alpha_env)),
+        font=font,
+        anchor="mm",
+    )
+    roi_rgba.alpha_composite(overlay)
+    if canvas.mode == "RGBA":
+        canvas.paste(roi_rgba, (rx0, ry0))
+    else:
+        canvas.paste(roi_rgba.convert(canvas.mode), (rx0, ry0))
 
 
 # Precomputed deterministic ambient particle seeds
@@ -724,11 +748,11 @@ _DUST_A = _RNG.uniform(38, 86, 42).astype(int)
 
 
 def _apply_continuous_ambient(frame_rgb: Image.Image, ambient: str, global_t: float) -> Image.Image:
-    """Composite continuous episode-clock ambient motes/smoke/bokeh/rain so nothing resets on cuts."""
+    """Draw continuous episode-clock ambient motes/smoke/bokeh/rain directly in-place onto RGB canvas."""
     if ambient == "none":
         return frame_rgb
-    layer = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(layer)
+    canvas = frame_rgb if frame_rgb.mode == "RGB" else frame_rgb.convert("RGB")
+    draw = ImageDraw.Draw(canvas, "RGBA")
     if ambient == "rain":
         for i in range(42):
             x = int((_DUST_X0[i] + global_t * 240.0) % CANVAS_W)
@@ -753,7 +777,7 @@ def _apply_continuous_ambient(frame_rgb: Image.Image, ambient: str, global_t: fl
             y = (_DUST_Y0[i] + global_t * _DUST_VY[i]) % CANVAS_H
             rad = float(_DUST_R[i])
             draw.ellipse([x - rad, y - rad, x + rad, y + rad], fill=(245, 240, 225, int(_DUST_A[i])))
-    return Image.alpha_composite(frame_rgb.convert("RGBA"), layer).convert("RGB")
+    return canvas
 
 
 def _compute_panel_pose(
@@ -833,6 +857,7 @@ def _render_panel_locked_dead_center(
     scale: float,
     opacity: float,
     focus: tuple[float, float],
+    shadow_baked: bool = False,
 ) -> None:
     """Lock the outer panel viewport dead-center on 1920x1080 (+/-0px) and clamp zoom/pan strictly inside."""
     if opacity <= 0.01:
@@ -844,16 +869,6 @@ def _render_panel_locked_dead_center(
     box_x = (CANVAS_W - dw) // 2
     box_y = (CANVAS_H - dh) // 2
 
-    shadow_card = sp.get("shadow_card")
-    if shadow_card is not None:
-        if opacity < 0.999:
-            sh_copy = shadow_card.copy()
-            sh_copy.putalpha(sh_copy.getchannel("A").point(lambda v: int(v * opacity)))
-            canvas.alpha_composite(sh_copy, (box_x - pad, box_y - pad))
-        else:
-            canvas.alpha_composite(shadow_card, (box_x - pad, box_y - pad))
-
-    fg: Image.Image = sp["fg"]
     eff_scale = max(1.0, float(scale))
     max_ix = max(0.0, (eff_scale - 1.0) * dw * 0.5)
     max_iy = max(0.0, (eff_scale - 1.0) * dh * 0.5)
@@ -862,8 +877,53 @@ def _render_panel_locked_dead_center(
     fy_shift = (0.5 - float(focus[1])) * max_iy * 2.0
     inner_dx = max(-max_ix, min(max_ix, float(dx) + fx_shift))
     inner_dy = max(-max_iy, min(max_iy, float(dy) + fy_shift))
+    is_identity = eff_scale <= 1.0005 and abs(inner_dx) < 0.25 and abs(inner_dy) < 0.25
 
-    if eff_scale <= 1.0005 and abs(inner_dx) < 0.25 and abs(inner_dy) < 0.25:
+    shadow_card = sp.get("shadow_card")
+    # Fast RGB path when fully opaque (eliminates full-1080p RGB<->RGBA conversion)
+    if opacity >= 0.999 and canvas.mode == "RGB":
+        if shadow_card is not None and not shadow_baked:
+            sx0 = max(0, box_x - pad)
+            sy0 = max(0, box_y - pad)
+            sx1 = min(CANVAS_W, box_x - pad + shadow_card.width)
+            sy1 = min(CANVAS_H, box_y - pad + shadow_card.height)
+            if sx1 > sx0 and sy1 > sy0:
+                s_roi = canvas.crop((sx0, sy0, sx1, sy1)).convert("RGBA")
+                sh_src = shadow_card.crop((sx0 - (box_x - pad), sy0 - (box_y - pad), sx1 - (box_x - pad), sy1 - (box_y - pad)))
+                s_roi.alpha_composite(sh_src)
+                canvas.paste(s_roi.convert("RGB"), (sx0, sy0))
+
+        fg_rgb = sp.get("fg_rgb")
+        if fg_rgb is None:
+            fg_rgb = sp["fg"].convert("RGB") if sp["fg"].mode != "RGB" else sp["fg"]
+        if is_identity:
+            warped_rgb = fg_rgb
+        else:
+            inv_s = 1.0 / eff_scale
+            cx_dst = dw * 0.5 + inner_dx
+            cy_dst = dh * 0.5 + inner_dy
+            c = (dw * 0.5) - inv_s * cx_dst
+            f = (dh * 0.5) - inv_s * cy_dst
+            warped_rgb = fg_rgb.transform(
+                (dw, dh),
+                Image.Transform.AFFINE,
+                (inv_s, 0.0, c, 0.0, inv_s, f),
+                resample=Image.Resampling.BILINEAR,
+            )
+        canvas.paste(warped_rgb, (box_x, box_y))
+        return
+
+    # Fade / RGBA fallback path (opacity < 0.999 or RGBA canvas)
+    if shadow_card is not None and not shadow_baked:
+        if opacity < 0.999:
+            sh_copy = shadow_card.copy()
+            sh_copy.putalpha(sh_copy.getchannel("A").point(lambda v: int(v * opacity)))
+            canvas.alpha_composite(sh_copy, (box_x - pad, box_y - pad))
+        else:
+            canvas.alpha_composite(shadow_card, (box_x - pad, box_y - pad))
+
+    fg: Image.Image = sp["fg"]
+    if is_identity:
         warped = fg.copy() if opacity < 0.999 else fg
     else:
         inv_s = 1.0 / eff_scale
@@ -938,29 +998,39 @@ def _render_single_beat_frame(
     global_t: float,
     panel_weights: list[float] | None = None,
 ) -> Image.Image:
-    """Render one clean upright (0-deg) dead-center locked 1920x1080 RGB frame with soft drop shadow."""
+    """Render one clean upright (0-deg) dead-center locked 1920x1080 RGB frame with pre-baked drop shadow."""
     t_norm = min(1.0, max(0.0, t_s / max(0.05, dur_s)))
     pname = preset["name"]
     params = preset.get("params") or {}
 
     if len(sprites) >= 2:
         _, sp, sub_t, sub_dur = _pick_weighted_sprite(sprites, t_s, dur_s, panel_weights)
-        bd = sp.get("backdrop", backdrop)
-        canvas = bd.convert("RGBA") if bd.size == (CANVAS_W, CANVAS_H) else bd.resize(
-            (CANVAS_W, CANVAS_H), Image.Resampling.BILINEAR
-        ).convert("RGBA")
         dx, dy, scale, opacity, focus = _compute_panel_pose(sp, sub_t, sub_dur, preset, is_multi_sub=True)
-        _render_panel_locked_dead_center(canvas, sp, dx, dy, scale, opacity, focus)
-        return _apply_continuous_ambient(canvas.convert("RGB"), ambient, global_t)
+        is_multi_sub_flag = True
+    else:
+        sp = sprites[0]
+        dx, dy, scale, opacity, focus = _compute_panel_pose(sp, t_s, dur_s, preset, is_multi_sub=False)
+        is_multi_sub_flag = False
 
-    sp = sprites[0]
+    if opacity >= 0.999 and "backdrop_with_shadow" in sp:
+        canvas = sp["backdrop_with_shadow"].copy()
+        _render_panel_locked_dead_center(canvas, sp, dx, dy, scale, opacity, focus, shadow_baked=True)
+        if not is_multi_sub_flag and pname == "hud_popup":
+            _draw_hud_popup(
+                canvas,
+                params.get("text", "SYSTEM ALERT"),
+                params.get("position", "top"),
+                params.get("accent", "#3ad6ff"),
+                t_norm,
+            )
+        return _apply_continuous_ambient(canvas, ambient, global_t)
+
     bd = sp.get("backdrop", backdrop)
     canvas = bd.convert("RGBA") if bd.size == (CANVAS_W, CANVAS_H) else bd.resize(
         (CANVAS_W, CANVAS_H), Image.Resampling.BILINEAR
     ).convert("RGBA")
-    dx, dy, scale, opacity, focus = _compute_panel_pose(sp, t_s, dur_s, preset, is_multi_sub=False)
-    _render_panel_locked_dead_center(canvas, sp, dx, dy, scale, opacity, focus)
-    if pname == "hud_popup":
+    _render_panel_locked_dead_center(canvas, sp, dx, dy, scale, opacity, focus, shadow_baked=False)
+    if not is_multi_sub_flag and pname == "hud_popup":
         _draw_hud_popup(
             canvas,
             params.get("text", "SYSTEM ALERT"),
@@ -977,7 +1047,7 @@ def _prepare_beat_assets(
     panels_by_id: dict[str, dict],
     job_dir: Path,
 ) -> tuple[Image.Image, list[dict]]:
-    """Precompute blurred backdrops + centered foreground layers & shadow cards once per beat."""
+    """Precompute blurred backdrops, pre-baked backdrop+shadow RGB cards, and foregrounds once per beat."""
     pids = beat["panel_ids"]
     raw_imgs = [
         _trim_white_gutter_overhang(Image.open(job_dir / panels_by_id[pid]["image_path"]).convert("RGB"))
@@ -988,17 +1058,26 @@ def _prepare_beat_assets(
     for im in raw_imgs:
         dw, dh = _fit_contain_size(im.width, im.height, CANVAS_W, CANVAS_H)
         max_sc = min(MAX_UPSCALE, max(1.0, (im.width * MAX_UPSCALE) / max(1, dw)))
-        fg = im.resize((dw, dh), Image.Resampling.LANCZOS).convert("RGBA")
+        fg_rgb = im.resize((dw, dh), Image.Resampling.LANCZOS)
+        fg = fg_rgb.convert("RGBA")
         shadow_pad = 28
         shadow_card = _build_panel_shadow_only(dw, dh, pad=shadow_pad, radius=12)
         sprite_compat = shadow_card.copy()
         sprite_compat.paste(fg, (shadow_pad, shadow_pad))
+        backdrop = _make_blurred_backdrop(im)
+        box_x = (CANVAS_W - dw) // 2
+        box_y = (CANVAS_H - dh) // 2
+        bd_rgba = backdrop.convert("RGBA")
+        bd_rgba.alpha_composite(shadow_card, (box_x - shadow_pad, box_y - shadow_pad))
+        backdrop_with_shadow = bd_rgba.convert("RGB")
         sprites.append({
             "fg": fg,
+            "fg_rgb": fg_rgb,
             "shadow_card": shadow_card,
             "shadow_pad": shadow_pad,
             "sprite": sprite_compat,
-            "backdrop": _make_blurred_backdrop(im),
+            "backdrop": backdrop,
+            "backdrop_with_shadow": backdrop_with_shadow,
             "cx": CANVAS_W / 2,
             "cy": CANVAS_H / 2,
             "draw_w": dw,
@@ -1104,14 +1183,21 @@ def _load_watermark(job_dir: Path) -> Image.Image | None:
 
 
 def _apply_top_right_watermark(frame_rgb: Image.Image, wm: Image.Image | None) -> Image.Image:
-    """Composite crisp translucent 'え' watermark in top-right dark margin (clear of centered art)."""
+    """Composite crisp translucent 'え' watermark on only the top-right ROI (zero full-frame RGBA conversion)."""
     if wm is None:
         return frame_rgb
-    rgba = frame_rgb.convert("RGBA")
     x = max(0, CANVAS_W - wm.width - 36)
     y = 26
-    rgba.alpha_composite(wm, (x, y))
-    return rgba.convert("RGB")
+    x2 = min(frame_rgb.width, x + wm.width)
+    y2 = min(frame_rgb.height, y + wm.height)
+    if x2 <= x or y2 <= y:
+        return frame_rgb
+    out = frame_rgb.copy() if frame_rgb.mode == "RGB" else frame_rgb.convert("RGB")
+    roi_rgba = out.crop((x, y, x2, y2)).convert("RGBA")
+    wm_crop = wm if (x2 - x, y2 - y) == wm.size else wm.crop((0, 0, x2 - x, y2 - y))
+    roi_rgba.alpha_composite(wm_crop)
+    out.paste(roi_rgba.convert("RGB"), (x, y))
+    return out
 
 
 def _render_beat_range_worker(task: tuple[int, int, str]) -> str:
