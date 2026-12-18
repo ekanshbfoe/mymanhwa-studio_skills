@@ -23,7 +23,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from kaggle_io import normalize_kaggle_ref, normalize_kaggle_slug  # noqa: E402
+from kaggle_io import download_file_resilient, normalize_kaggle_ref, normalize_kaggle_slug  # noqa: E402
 
 KAGGLE_API = "https://api.kaggle.com/v1"
 ACTIVE_SESSION_STATES = frozenset({"QUEUED", "RUNNING", "CANCEL_REQUESTED"})
@@ -629,6 +629,64 @@ def _kaggle_download_file(owner: str, slug: str, file_name: str, token: str) -> 
         raise
 
 
+def download_kernel_outputs(
+    user: str,
+    kernel_slug: str,
+    out_dir: Path,
+    token: str | None = None,
+    file_names: list[str] | None = None,
+    threads: int = 4,
+) -> dict:
+    """List and download outputs from `<user>/<kernel_slug>` using download_file_resilient."""
+    tok = _resolve_kaggle_token(token)
+    norm_slug = normalize_kaggle_slug(kernel_slug)
+    all_files: list[dict] = []
+    page_token: str | None = None
+    while True:
+        body: dict[str, object] = {"userName": user, "kernelSlug": norm_slug, "pageSize": 100}
+        if page_token:
+            body["pageToken"] = page_token
+        res = _kaggle_post("kernels.KernelsApiService", "ListKernelSessionOutput", body, tok)
+        all_files.extend(res.get("files") or [])
+        page_token = res.get("nextPageToken") or None
+        if not page_token:
+            break
+
+    wanted = {f.replace("\\", "/").lstrip("/") for f in file_names} if file_names else None
+    out_dir.mkdir(parents=True, exist_ok=True)
+    downloaded: list[dict] = []
+    for item in all_files:
+        fname = str(item.get("fileName") or "").replace("\\", "/").lstrip("/")
+        url = str(item.get("url") or "")
+        if not fname or not url:
+            continue
+        if wanted is not None and fname not in wanted and Path(fname).name not in wanted:
+            continue
+        dest = (out_dir / fname).resolve()
+        out_root = out_dir.resolve()
+        if out_root not in dest.parents:
+            raise RuntimeError(f"Refusing path traversal in Kaggle output file: {fname!r}")
+        stats = download_file_resilient(url, dest, threads=threads, chunk_mb=4, retries=4)
+        downloaded.append({"file": fname, **stats})
+
+    return {"kernel": f"{user}/{norm_slug}", "downloaded_count": len(downloaded), "files": downloaded}
+
+
+def cmd_download(args: argparse.Namespace) -> int:
+    slug_only = normalize_kaggle_slug(args.kernel_slug.split("/", 1)[-1])
+    user = args.kaggle_user or (args.kernel_slug.split("/", 1)[0] if "/" in args.kernel_slug else "oceanhave")
+    res = download_kernel_outputs(
+        user=user,
+        kernel_slug=slug_only,
+        out_dir=args.out_dir,
+        token=args.token,
+        file_names=args.files,
+        threads=args.threads,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def _upload_blob_curl(curl_bin: str, url: str, file_path: Path, fname: str) -> None:
     """Stream a file to Kaggle's signed blob upload URL via curl -T."""
     proc = subprocess.run(
@@ -1075,6 +1133,15 @@ def build_parser() -> argparse.ArgumentParser:
     ver.add_argument("--out-dir", required=True, type=Path, help="Directory containing downloaded Kaggle outputs.")
     ver.add_argument("--storyboard", type=Path, default=None, help="Optional storyboard.json to verify 1:1 beat IDs.")
     ver.set_defaults(func=cmd_verify)
+
+    dl = sub.add_parser("download", help="Download completed Kaggle kernel outputs using 4-thread HTTP 206 Range.")
+    dl.add_argument("--kaggle-user", default="", help="Kaggle username (or pass owner/slug via --kernel-slug).")
+    dl.add_argument("--kernel-slug", required=True, help="Kaggle notebook slug.")
+    dl.add_argument("--out-dir", required=True, type=Path, help="Local output directory.")
+    dl.add_argument("--files", nargs="*", default=None, help="Optional list of filenames/basenames to download.")
+    dl.add_argument("--threads", type=int, default=4, help="Parallel HTTP 206 download threads (default: 4).")
+    dl.add_argument("--token", default=None, help="Optional Kaggle Bearer API token.")
+    dl.set_defaults(func=cmd_download)
 
     grd = sub.add_parser("guard", help="Check if a Kaggle GPU session is already QUEUED ({} response) or RUNNING; exits 2 if active.")
     grd.add_argument("--kaggle-user", default="", help="Kaggle username (or pass owner/slug via --kernel-slug).")

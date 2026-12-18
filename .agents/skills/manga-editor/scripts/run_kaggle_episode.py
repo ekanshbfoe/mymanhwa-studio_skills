@@ -23,7 +23,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from kaggle_io import normalize_kaggle_ref, normalize_kaggle_slug  # noqa: E402
+from kaggle_io import download_file_resilient, normalize_kaggle_ref, normalize_kaggle_slug  # noqa: E402
 from prepare_kaggle_render_job import (  # noqa: E402
     SHARED_ASSETS_SLUG,
     main as render_job_main,
@@ -389,43 +389,12 @@ class KaggleClient:
                 break
         return files, log_text
 
-    def download_url_to_path(self, url: str, dest: Path) -> None:
-        """Stream a Kaggle signed output URL to `dest` via curl.exe (urllib fallback)."""
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp_dest = dest.with_name(f".{dest.name}.part")
-        tmp_dest.unlink(missing_ok=True)
-
-        def _dl() -> None:
-            curl_bin = shutil.which("curl.exe") or shutil.which("curl")
-            if curl_bin:
-                proc = subprocess.run(
-                    [
-                        curl_bin, "-sSL", "--fail",
-                        "--max-time", "600",
-                        "--retry", "3",
-                        "--retry-delay", "2",
-                        "-o", str(tmp_dest),
-                        url,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                if proc.returncode != 0:
-                    raise RuntimeError(f"curl download failed ({proc.returncode}): {proc.stderr.strip()[-250:]}")
-            else:
-                req = urllib.request.Request(url, method="GET")
-                with urllib.request.urlopen(req, timeout=300) as resp, tmp_dest.open("wb") as out_f:
-                    shutil.copyfileobj(resp, out_f, length=1024 * 1024)
-            if not tmp_dest.is_file() or tmp_dest.stat().st_size == 0:
-                raise RuntimeError(f"Downloaded empty file for {dest.name}")
-            os.replace(tmp_dest, dest)
-
-        try:
-            self._call_with_backoff(f"download({dest.name})", _dl)
-        finally:
-            tmp_dest.unlink(missing_ok=True)
+    def download_url_to_path(self, url: str, dest: Path) -> dict[str, Any] | None:
+        """Download a Kaggle signed output URL to `dest` via 4-thread HTTP 206 Range + atomic rename."""
+        return self._call_with_backoff(
+            f"download({dest.name})",
+            lambda: download_file_resilient(url, dest, threads=4, chunk_mb=4, retries=4),
+        )
 
 
 def _slug_with_attempt(base_slug: str, attempt: int) -> str:
