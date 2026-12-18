@@ -2,7 +2,7 @@
 
 Reuses the Project_Jumbo Drama 3 (`speech.cpp`) voice stack, `takes.py` pacing
 and sanity checks, `wav.py` PCM I/O, Dual T4 memory split (`CUDA_VISIBLE_DEVICES=0,1`,
-`JUMBO_GPU_MEMORY_FRACTION=0.80`, `OMP_NUM_THREADS=3`), and 50-minute watchdog.
+`JUMBO_GPU_MEMORY_FRACTION=0.80`, `OMP_NUM_THREADS=3`), and 80-minute watchdog.
 
 Inputs (checked in this order):
 1. `/kaggle/input/**/storyboard.json` or inline `INLINE_STORYBOARD_B64` (injected by
@@ -51,7 +51,7 @@ import numpy as np
 WORK_DIR = Path("/kaggle/working") if os.path.isdir("/kaggle/working") else Path("./voice_out")
 BEATS_DIR = WORK_DIR / "beats"
 
-WATCHDOG_MINUTES = int(os.environ.get("MANGA_WATCHDOG_MINUTES", "50"))
+WATCHDOG_MINUTES = int(os.environ.get("MANGA_WATCHDOG_MINUTES", "80"))
 VOICE_DESIGN = os.environ.get(
     "MANGA_VOICE_DESIGN", "calm, expressive Indian female narrator voice"
 )
@@ -151,7 +151,7 @@ def start_watchdog() -> None:
     def _watch() -> None:
         while time.time() - T0 < WATCHDOG_MINUTES * 60:
             time.sleep(10)
-        REPORT["warnings"].append(f"50-minute watchdog triggered at {WATCHDOG_MINUTES}m")
+        REPORT["warnings"].append(f"{WATCHDOG_MINUTES}-minute watchdog triggered at {WATCHDOG_MINUTES}m")
         log_step("watchdog_stop", reason="time_limit")
         os._exit(1)
 
