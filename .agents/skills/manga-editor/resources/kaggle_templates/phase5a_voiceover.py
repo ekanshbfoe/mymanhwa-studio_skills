@@ -35,6 +35,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import wave
@@ -713,7 +714,7 @@ def find_speech_binary(inputs: str = "/kaggle/input", local: str = "/tmp/jumbo-s
     raise RuntimeError("speech.cpp binary not found; attach jumbo-speechcpp-cuda75 dataset")
 
 
-def resolve_gguf_weights(quant: str = DEFAULT_QUANT, inputs: str = "/kaggle/input") -> tuple[str, str]:
+def resolve_local_gguf_weights(quant: str = DEFAULT_QUANT, inputs: str = "/kaggle/input") -> tuple[str, str] | None:
     if os.environ.get("JUMBO_WEIGHTS") and os.path.isfile(os.environ["JUMBO_WEIGHTS"]):
         return os.environ["JUMBO_WEIGHTS"], "env"
     target_name = FILES[quant]
@@ -722,8 +723,24 @@ def resolve_gguf_weights(quant: str = DEFAULT_QUANT, inputs: str = "/kaggle/inpu
         attached = [p for p in sorted(glob.glob(f"{inputs}/**/Drama-35B-A3B-v3-*.gguf", recursive=True)) if os.path.isfile(p)]
     if attached:
         return attached[0], "attached_dataset"
+    return None
 
-    from huggingface_hub import hf_hub_download
+
+def has_local_drama3_gguf(quant: str = DEFAULT_QUANT, inputs: str = "/kaggle/input") -> bool:
+    return resolve_local_gguf_weights(quant=quant, inputs=inputs) is not None
+
+
+def resolve_gguf_weights(quant: str = DEFAULT_QUANT, inputs: str = "/kaggle/input") -> tuple[str, str]:
+    local_hit = resolve_local_gguf_weights(quant=quant, inputs=inputs)
+    if local_hit is not None:
+        return local_hit
+
+    target_name = FILES[quant]
+    try:
+        from huggingface_hub import hf_hub_download
+    except ImportError:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], check=True)
+        from huggingface_hub import hf_hub_download
 
     # Download into /tmp (or /kaggle/tmp if /tmp lacks >=30 GB free), NEVER /kaggle/working
     tmp_free = shutil.disk_usage("/tmp").free if os.path.isdir("/tmp") else 0
@@ -1013,24 +1030,94 @@ def setup_gpu_env() -> int:
     return len(gpus)
 
 
-def load_whisper(gpu_count: int):
+def _extract_tar_to(tar_path: str | Path, dest_dir: Path) -> Path:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tar_path, "r") as tf:
+        tf.extractall(dest_dir)
+    return dest_dir
+
+
+def _install_faster_whisper_from_cache(input_root: str | Path, work_root: str | Path) -> bool:
+    """Install faster-whisper==1.1.1 offline from whisper_wheels.tar (or wheelhouse dir) when attached."""
+    wheel_tars = sorted(glob.glob(f"{input_root}/**/whisper_wheels.tar", recursive=True))
+    wheels_dir: Path | None = None
+    if wheel_tars:
+        try:
+            wheels_dir = _extract_tar_to(wheel_tars[0], Path(work_root) / "whisper_wheels")
+        except Exception as exc:
+            REPORT["warnings"].append(f"whisper_wheels.tar extraction failed, falling back to PyPI: {exc}")
+            wheels_dir = None
+    if wheels_dir is None:
+        wheel_dirs = sorted(glob.glob(f"{input_root}/**/whisper_wheels", recursive=True))
+        for cand in wheel_dirs:
+            if Path(cand).is_dir() and list(Path(cand).glob("*.whl")):
+                wheels_dir = Path(cand)
+                break
+    if wheels_dir is not None and any(wheels_dir.rglob("*.whl")):
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "--no-index", "--find-links", str(wheels_dir), "faster-whisper==1.1.1"],
+                check=True,
+            )
+            return True
+        except Exception as exc:
+            REPORT["warnings"].append(f"Offline faster-whisper wheel install failed, falling back to PyPI: {exc}")
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "faster-whisper==1.1.1"], check=True)
+    return False
+
+
+def _resolve_whisper_model_source(input_root: str | Path, work_root: str | Path) -> tuple[str, bool]:
+    """Return (model_arg, local_files_only) preferring cached whisper_large_v3.tar or extracted dir."""
+    tar_matches = sorted(glob.glob(f"{input_root}/**/whisper_large_v3.tar", recursive=True))
+    if tar_matches:
+        try:
+            extract_dir = _extract_tar_to(tar_matches[0], Path(work_root) / "whisper_large_v3")
+            if (extract_dir / "model.bin").is_file():
+                return str(extract_dir), True
+            nested = next(extract_dir.rglob("model.bin"), None)
+            if nested is not None and nested.is_file():
+                return str(nested.parent), True
+        except Exception as exc:
+            REPORT["warnings"].append(f"whisper_large_v3.tar extraction failed, falling back to online load: {exc}")
+
+    for dir_match in sorted(glob.glob(f"{input_root}/**/whisper_large_v3", recursive=True)):
+        cand = Path(dir_match)
+        if cand.is_dir() and (cand / "model.bin").is_file():
+            return str(cand), True
+
+    return "large-v3", False
+
+
+def load_whisper(gpu_count: int, input_root: str | Path = "/kaggle/input", work_root: str | Path = "/tmp"):
+    t_load = time.time()
     bootstrap_cuda12_libs()
     try:
         from faster_whisper import WhisperModel
     except ImportError:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "faster-whisper==1.1.1"], check=True)
+        _install_faster_whisper_from_cache(input_root, work_root)
         from faster_whisper import WhisperModel
 
+    model_source, local_only = _resolve_whisper_model_source(input_root, work_root)
+    whisper_kwargs = {"local_files_only": True} if local_only else {}
+
+    asr = None
     if gpu_count >= 1:
         dev_idx = 1 if gpu_count >= 2 else 0
         try:
             # Place Whisper on GPU 1 BEFORE Drama3Runner starts so speech.cpp accounts for its VRAM
-            asr = WhisperModel("large-v3", device="cuda", device_index=dev_idx, compute_type="int8_float16")
+            asr = WhisperModel(model_source, device="cuda", device_index=dev_idx, compute_type="int8_float16", **whisper_kwargs)
             whisper_words(asr, np.zeros(8000, dtype=np.int16), 16000)
-            return asr
         except Exception as exc:
             REPORT["warnings"].append(f"Whisper CUDA fallback to CPU int8: {exc}")
-    return WhisperModel("large-v3", device="cpu", compute_type="int8")
+            asr = None
+
+    if asr is None:
+        asr = WhisperModel(model_source, device="cpu", compute_type="int8", **whisper_kwargs)
+
+    REPORT["whisper_cache_hit"] = local_only
+    REPORT["whisper_load_s"] = round(time.time() - t_load, 2)
+    print(f"Whisper ready: whisper_cache_hit={local_only} whisper_load_s={REPORT['whisper_load_s']}", flush=True)
+    return asr
 
 
 def whisper_words(asr, pcm: np.ndarray, rate: int) -> list[list]:
@@ -1760,9 +1847,13 @@ async def run_pipeline() -> None:
         attached_ggufs = sorted(glob.glob("/kaggle/input/**/Drama-35B-A3B-v3-*.gguf", recursive=True))
         attached_voices = sorted(glob.glob("/kaggle/input/**/narrator_female.voice.gguf", recursive=True))
         attached_outros = sorted(glob.glob("/kaggle/input/**/outro_signoff.wav", recursive=True))
+        attached_whisper = sorted(glob.glob("/kaggle/input/**/whisper_large_v3.tar", recursive=True)) or [
+            p for p in sorted(glob.glob("/kaggle/input/**/whisper_large_v3", recursive=True)) if (Path(p) / "model.bin").is_file()
+        ]
         REPORT["model_source"] = "attached_dataset" if attached_ggufs else "dry_synth"
         REPORT["cache_hit"] = bool(attached_ggufs)
         REPORT["voice_cache_hit"] = bool(attached_voices)
+        REPORT["whisper_cache_hit"] = bool(attached_whisper)
         voice_path = WORK_DIR / "narrator_female.voice.gguf"
         if attached_voices:
             shutil.copy2(attached_voices[0], voice_path)
@@ -1772,23 +1863,31 @@ async def run_pipeline() -> None:
         if attached_outros:
             shutil.copy2(attached_outros[0], WORK_DIR / "outro_signoff.wav")
             log_step("outro_wav_loaded", source=attached_outros[0], cache_hit=True, dry_synth=True)
-        log_step("drama3_ready", quant=DEFAULT_QUANT, model_source=REPORT["model_source"], cache_hit=REPORT["cache_hit"], voice_cache_hit=REPORT["voice_cache_hit"], dry_synth=True)
+        log_step("drama3_ready", quant=DEFAULT_QUANT, model_source=REPORT["model_source"], cache_hit=REPORT["cache_hit"], voice_cache_hit=REPORT["voice_cache_hit"], whisper_cache_hit=REPORT["whisper_cache_hit"], dry_synth=True)
     else:
-        try:
-            import huggingface_hub  # noqa: F401
-        except ImportError:
-            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], check=True)
+        if not has_local_drama3_gguf(DEFAULT_QUANT):
+            try:
+                import huggingface_hub  # noqa: F401
+            except ImportError:
+                subprocess.run([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], check=True)
         asr = load_whisper(gpu_count)
-        log_step("whisper_ready", model="large-v3", gpus=gpu_count)
+        log_step(
+            "whisper_ready",
+            model="large-v3",
+            gpus=gpu_count,
+            whisper_cache_hit=REPORT.get("whisper_cache_hit", False),
+            whisper_load_s=REPORT.get("whisper_load_s", 0.0),
+        )
         runner = Drama3Runner(quant=DEFAULT_QUANT)
         await runner.start()
         REPORT["model_source"] = runner.model_source
         REPORT["cache_hit"] = runner.model_source == "attached_dataset"
         voice_path = await ensure_female_voice(runner, asr, tmp_dir)
-        log_step("drama3_ready", quant=DEFAULT_QUANT, model_source=runner.model_source, cache_hit=REPORT["cache_hit"], voice_cache_hit=REPORT.get("voice_cache_hit", False), sample_rate=runner.sample_rate)
+        log_step("drama3_ready", quant=DEFAULT_QUANT, model_source=runner.model_source, cache_hit=REPORT["cache_hit"], voice_cache_hit=REPORT.get("voice_cache_hit", False), whisper_cache_hit=REPORT.get("whisper_cache_hit", False), sample_rate=runner.sample_rate)
 
     exchange.status_doc["cache_hit"] = REPORT.get("cache_hit", False)
     exchange.status_doc["voice_cache_hit"] = REPORT.get("voice_cache_hit", False)
+    exchange.status_doc["whisper_cache_hit"] = REPORT.get("whisper_cache_hit", False)
 
     await ensure_outro_signoff_wav(runner, voice_path, tmp_dir)
     rendered_chapters: set[str] = set()

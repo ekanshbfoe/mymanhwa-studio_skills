@@ -23,6 +23,7 @@ KAGGLE_API = "https://api.kaggle.com/v1"
 ACTIVE_SESSION_STATES = frozenset({"QUEUED", "RUNNING", "CANCEL_REQUESTED"})
 AUTH_DATASET_SLUG = "manga-editor-kaggle-auth"
 CACHE_DATASET_SLUG = "manga-editor-drama3-cache"
+WHISPER_CACHE_DATASET_SLUG = "manga-editor-whisper-cache"
 
 
 def normalize_session_status(raw: dict | None) -> str:
@@ -200,7 +201,7 @@ def cmd_push(args: argparse.Namespace) -> int:
         time.sleep(2)
 
     ds_sources = list(meta.get("dataset_sources", []))
-    for meta_key in ("cache_dataset", "auth_dataset"):
+    for meta_key in ("cache_dataset", "whisper_cache_dataset", "auth_dataset"):
         extra_ds = (meta.get(meta_key) or "").strip()
         if extra_ds and extra_ds not in ds_sources and dataset_exists(extra_ds, token):
             ds_sources.append(extra_ds)
@@ -399,6 +400,7 @@ def cmd_package(args: argparse.Namespace) -> int:
         tok_for_lookup = None
 
     cache_ds = ""
+    whisper_cache_ds = ""
     if not args.no_cache:
         cache_ds = (args.cache_dataset or f"{owner_slug}/{CACHE_DATASET_SLUG}").strip()
         if args.cache_dataset:
@@ -406,6 +408,14 @@ def cmd_package(args: argparse.Namespace) -> int:
                 datasets.append(cache_ds)
         elif tok_for_lookup and dataset_exists(cache_ds, tok_for_lookup) and cache_ds not in datasets:
             datasets.append(cache_ds)
+
+        whisper_cache_arg = getattr(args, "whisper_cache_dataset", "")
+        whisper_cache_ds = (whisper_cache_arg or f"{owner_slug}/{WHISPER_CACHE_DATASET_SLUG}").strip()
+        if whisper_cache_arg:
+            if whisper_cache_ds not in datasets:
+                datasets.append(whisper_cache_ds)
+        elif tok_for_lookup and dataset_exists(whisper_cache_ds, tok_for_lookup) and whisper_cache_ds not in datasets:
+            datasets.append(whisper_cache_ds)
 
     auth_ds = ""
     if not getattr(args, "no_auth", False):
@@ -429,6 +439,7 @@ def cmd_package(args: argparse.Namespace) -> int:
         "enable_internet": True,
         "dataset_sources": datasets,
         "cache_dataset": cache_ds,
+        "whisper_cache_dataset": whisper_cache_ds,
         "auth_dataset": auth_ds,
     }
     if enable_gpu:
@@ -1020,7 +1031,8 @@ def build_parser() -> argparse.ArgumentParser:
     pkg.add_argument("--queue-dataset", default="", help="Optional default QUEUE_DATASET_REF (<owner>/<slug>).")
     pkg.add_argument("--status-dataset", default="", help="Optional default STATUS_DATASET_REF (<owner>/<slug>).")
     pkg.add_argument("--cache-dataset", default="", help="Optional Drama 3 + voice cache dataset (<owner>/manga-editor-drama3-cache).")
-    pkg.add_argument("--no-cache", action="store_true", help="Do not auto-attach Drama 3 cache dataset.")
+    pkg.add_argument("--whisper-cache-dataset", default="", help="Optional Whisper large-v3 + wheels cache dataset (<owner>/manga-editor-whisper-cache).")
+    pkg.add_argument("--no-cache", action="store_true", help="Do not auto-attach Drama 3 or Whisper cache datasets.")
     pkg.add_argument("--auth-dataset", default="", help="Optional private Kaggle auth dataset (<owner>/manga-editor-kaggle-auth).")
     pkg.add_argument("--no-auth", action="store_true", help="Do not auto-attach private Kaggle auth dataset.")
     pkg.add_argument("--no-gpu", action="store_true", help="Package as CPU-only notebook (0 GPU quota, e.g. for dry-synth verification).")
