@@ -526,6 +526,12 @@ def resolve_num_chunks(spec: str | int | None, num_chapters: int) -> int:
     return val
 
 
+def _chapter_sort_key(ch_id: str) -> tuple[int, int | str]:
+    if ch_id.startswith("ch_") and ch_id[3:].isdigit():
+        return (0, int(ch_id[3:]))
+    return (1, ch_id)
+
+
 class EpisodeOrchestrator:
     """Stateful 3-lane parallel Kaggle orchestrator (Voice -> Render -> QA)."""
 
@@ -552,10 +558,14 @@ class EpisodeOrchestrator:
         voice_verifier: Any = None,
         render_verifier: Any = None,
         download_retries: int = 4,
+        watch: bool = False,
+        watch_timeout_minutes: float = 30.0,
     ) -> None:
         resolved_chunks = resolve_num_chunks(num_chunks, len(chapters))
         if voice_batch_size < 1 or max_gpu < 1 or max_cpu < 1:
             raise ValueError("Concurrency and batch size limits must be >= 1")
+        if watch_timeout_minutes <= 0:
+            raise ValueError("watch_timeout_minutes must be > 0")
 
         self.series_dir = series_dir.resolve()
         self.chapters = chapters
@@ -578,6 +588,8 @@ class EpisodeOrchestrator:
         self.voice_verifier = voice_verifier
         self.render_verifier = render_verifier
         self.download_retries = max(1, download_retries)
+        self.watch = bool(watch)
+        self.watch_timeout_s = float(watch_timeout_minutes) * 60.0
 
         self.state_path = self.series_dir / "kaggle_episode_state.json"
         self.logs_dir = self.series_dir / "logs"
@@ -598,18 +610,19 @@ class EpisodeOrchestrator:
             tok = resolve_kaggle_token(self._cli_token)
             self.client = KaggleClient(tok, kaggle_user=self.kaggle_user)
 
-        for ch_id in self.chapters:
-            ch_dir = self.series_dir / "chapters" / ch_id
-            panels_path = ch_dir / "panels.json"
-            sb_path = ch_dir / "storyboard.json"
-            if not panels_path.is_file():
-                raise FileNotFoundError(f"Pre-flight failed: missing {panels_path}")
-            if not sb_path.is_file():
-                raise FileNotFoundError(f"Pre-flight failed: missing {sb_path}")
-            sb_data = json.loads(sb_path.read_text(encoding="utf-8-sig"))
-            gate_err = _enforce_pre_voiceover_sync_audit(sb_path, sb_data, skip_sync_audit=False)
-            if gate_err:
-                raise RuntimeError(f"Pre-flight sync-audit gate refused {ch_id}: {gate_err}")
+        if not self.watch:
+            for ch_id in self.chapters:
+                ch_dir = self.series_dir / "chapters" / ch_id
+                panels_path = ch_dir / "panels.json"
+                sb_path = ch_dir / "storyboard.json"
+                if not panels_path.is_file():
+                    raise FileNotFoundError(f"Pre-flight failed: missing {panels_path}")
+                if not sb_path.is_file():
+                    raise FileNotFoundError(f"Pre-flight failed: missing {sb_path}")
+                sb_data = json.loads(sb_path.read_text(encoding="utf-8-sig"))
+                gate_err = _enforce_pre_voiceover_sync_audit(sb_path, sb_data, skip_sync_audit=False)
+                if gate_err:
+                    raise RuntimeError(f"Pre-flight sync-audit gate refused {ch_id}: {gate_err}")
 
         required_datasets = [
             normalize_kaggle_ref(f"{self.kaggle_user}/{SPEECHCPP_DATASET_SLUG}"),
@@ -625,6 +638,23 @@ class EpisodeOrchestrator:
         self.state["updated_at"] = _utc_now_iso()
         atomic_write_json(self.state_path, self.state)
 
+    def _make_voice_batch_record(self, bid: str, chapters_slice: list[str]) -> dict[str, Any]:
+        """Build a standardized voice batch state entry."""
+        base_slug = sanitize_kaggle_slug(f"{self.episode_slug}-v-{bid}", max_len=44)
+        return {
+            "batch_id": bid,
+            "chapters": list(chapters_slice),
+            "primary_chapters": list(chapters_slice),
+            "state": "PENDING",
+            "attempt": 0,
+            "retries_used": 0,
+            "base_slug": base_slug,
+            "active_slug": _slug_with_attempt(base_slug, 0),
+            "started_at": None,
+            "completed_at": None,
+            "error": "",
+        }
+
     def _init_or_load_state(self) -> None:
         if self.resume and self.state_path.is_file():
             loaded = json.loads(self.state_path.read_text(encoding="utf-8-sig"))
@@ -632,6 +662,9 @@ class EpisodeOrchestrator:
                 self.state = loaded
                 assert self.client is not None
                 changed = False
+                if self.state.get("watch_timed_out"):
+                    self.state["watch_timed_out"] = False
+                    changed = True
                 for bid in self.state.get("voice_batch_order", []):
                     b = self.state["voice_batches"][bid]
                     if b.get("state") == "PUSHING":
@@ -654,24 +687,12 @@ class EpisodeOrchestrator:
 
         voice_batches: dict[str, dict[str, Any]] = {}
         batch_order: list[str] = []
-        for idx in range(0, len(self.chapters), self.voice_batch_size):
-            slice_chs = self.chapters[idx : idx + self.voice_batch_size]
-            bid = f"vb{len(batch_order) + 1:02d}"
-            base_slug = sanitize_kaggle_slug(f"{self.episode_slug}-v-{bid}", max_len=44)
-            voice_batches[bid] = {
-                "batch_id": bid,
-                "chapters": slice_chs,
-                "primary_chapters": list(slice_chs),
-                "state": "PENDING",
-                "attempt": 0,
-                "retries_used": 0,
-                "base_slug": base_slug,
-                "active_slug": _slug_with_attempt(base_slug, 0),
-                "started_at": None,
-                "completed_at": None,
-                "error": "",
-            }
-            batch_order.append(bid)
+        if not self.watch:
+            for idx in range(0, len(self.chapters), self.voice_batch_size):
+                slice_chs = self.chapters[idx : idx + self.voice_batch_size]
+                bid = f"vb{len(batch_order) + 1:02d}"
+                voice_batches[bid] = self._make_voice_batch_record(bid, slice_chs)
+                batch_order.append(bid)
 
         chapters_state: dict[str, dict[str, Any]] = {}
         for ch_id in self.chapters:
@@ -752,6 +773,9 @@ class EpisodeOrchestrator:
             "series_dir": str(self.series_dir),
             "episode_slug": self.episode_slug,
             "kaggle_user": self.kaggle_user,
+            "watch": self.watch,
+            "watch_timed_out": False,
+            "num_chunks": self.num_chunks,
             "chapters_order": list(self.chapters),
             "voice_batch_order": batch_order,
             "voice_batches": voice_batches,
@@ -1030,12 +1054,146 @@ class EpisodeOrchestrator:
             return False
         return True
 
+    def _is_chapter_already_done(self, ch_id: str) -> tuple[bool, dict[str, Any] | None]:
+        """Return (True, qa_report) if chapter already has a valid chapter_clean.mp4 and passed QA."""
+        ch_dir = self.series_dir / "chapters" / ch_id
+        mp4 = ch_dir / "chapter_clean.mp4"
+        qa_rep_path = ch_dir / "qa_out" / "qa_report.json"
+        tl_path = ch_dir / "voice_out" / "timeline.json"
+        if not mp4.is_file() or mp4.stat().st_size == 0 or not qa_rep_path.is_file():
+            return False, None
+        try:
+            qa_rep = json.loads(qa_rep_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            return False, None
+        if not isinstance(qa_rep, dict) or qa_rep.get("status") != "PASS":
+            return False, None
+        try:
+            if self.render_verifier is not None:
+                self.render_verifier(mp4, tl_path)
+            elif tl_path.is_file():
+                rc = render_job_main(["verify", "--video", str(mp4), "--timeline", str(tl_path)])
+                if rc != 0:
+                    return False, None
+        except Exception:
+            return False, None
+        return True, qa_rep
+
+    def _is_chapter_ready(self, ch_id: str) -> bool:
+        """Return True when panels/ is non-empty, storyboard.json parses cleanly, and vision_sync_approved == true."""
+        ch_dir = self.series_dir / "chapters" / ch_id
+        panels_dir = ch_dir / "panels"
+        panels_path = ch_dir / "panels.json"
+        sb_path = ch_dir / "storyboard.json"
+        audit_report_path = ch_dir / "sync_audit" / "sync_audit_report.json"
+        try:
+            if not panels_dir.is_dir() or not any(p.is_file() for p in panels_dir.iterdir()):
+                return False
+            if not panels_path.is_file() or not sb_path.is_file() or not audit_report_path.is_file():
+                return False
+            panels_data = json.loads(panels_path.read_text(encoding="utf-8-sig"))
+            sb_data = json.loads(sb_path.read_text(encoding="utf-8-sig"))
+            rep = json.loads(audit_report_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(panels_data, dict) or not isinstance(sb_data, dict) or not isinstance(rep, dict):
+                return False
+            if rep.get("vision_sync_approved") is not True or rep.get("status") != "PASS":
+                return False
+            return _enforce_pre_voiceover_sync_audit(sb_path, sb_data, skip_sync_audit=False) is None
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError):
+            return False
+
+    def _next_voice_batch_id(self) -> str:
+        """Return next sequential vbXX identifier without colliding with split or resumed batches."""
+        max_n = 0
+        for bid in self.state.get("voice_batches", {}):
+            m = re.fullmatch(r"vb(\d+)", str(bid))
+            if m:
+                max_n = max(max_n, int(m.group(1)))
+        return f"vb{max_n + 1:02d}"
+
+    def _scan_and_batch_watch_chapters(self) -> bool:
+        """Scan unbatched chapters in ascending order, skip already-done ones, and form vbXX batches."""
+        assigned: set[str] = set()
+        for bid in self.state.get("voice_batch_order", []):
+            assigned.update(self.state["voice_batches"][bid].get("chapters", []))
+        for ch_id in self.chapters:
+            if self.state["chapters"][ch_id]["voice_state"] in ("VERIFIED", "VOICE_FAILED"):
+                assigned.add(ch_id)
+
+        changed = False
+        for ch_id in self.chapters:
+            if ch_id in assigned:
+                continue
+            done, qa_rep = self._is_chapter_already_done(ch_id)
+            if done:
+                ch_st = self.state["chapters"][ch_id]
+                ch_st["voice_state"] = "VERIFIED"
+                ch_st["render_state"] = "VERIFIED"
+                ch_st["qa_state"] = "PASS"
+                ch_st["qa_report"] = qa_rep or {}
+                ch_st["skipped_already_done"] = True
+                for c_spec in ch_st["chunks"]:
+                    if c_spec["state"] == "PENDING":
+                        c_spec["state"] = "SKIPPED"
+                if ch_st["join"]["state"] == "PENDING":
+                    ch_st["join"]["state"] = "SKIPPED"
+                assigned.add(ch_id)
+                changed = True
+
+        unbatched = sorted((c for c in self.chapters if c not in assigned), key=_chapter_sort_key)
+        ready_unbatched = [c for c in unbatched if self._is_chapter_ready(c)]
+
+        while len(ready_unbatched) >= self.voice_batch_size:
+            slice_chs = ready_unbatched[: self.voice_batch_size]
+            bid = self._next_voice_batch_id()
+            self.state["voice_batches"][bid] = self._make_voice_batch_record(bid, slice_chs)
+            self.state["voice_batch_order"].append(bid)
+            ready_unbatched = ready_unbatched[self.voice_batch_size :]
+            slice_set = set(slice_chs)
+            unbatched = [c for c in unbatched if c not in slice_set]
+            changed = True
+
+        if ready_unbatched and len(ready_unbatched) == len(unbatched):
+            bid = self._next_voice_batch_id()
+            self.state["voice_batches"][bid] = self._make_voice_batch_record(bid, ready_unbatched)
+            self.state["voice_batch_order"].append(bid)
+            changed = True
+
+        if changed:
+            self._save_state()
+        return changed
+
+    def _has_active_or_pending_ready_work(self) -> bool:
+        """Return True if any GPU, CPU, or QA job is active or queued for already-ready chapters."""
+        if self._active_gpu_batches() or self._active_cpu_tasks():
+            return True
+        if any(not fut.done() for fut in self._qa_futures.values()):
+            return True
+        if any(
+            self.state["voice_batches"][bid]["state"] in ("PENDING", "PUSHING")
+            for bid in self.state["voice_batch_order"]
+        ):
+            return True
+        for ch_id in self.chapters:
+            ch_st = self.state["chapters"][ch_id]
+            if ch_st["voice_state"] == "VERIFIED" and ch_st["render_state"] in (
+                "WAIT_PREP",
+                "CHUNKS_READY",
+                "CHUNKS_RUNNING",
+            ):
+                return True
+            if ch_st["render_state"] == "VERIFIED" and ch_st["qa_state"] in ("PENDING", "RUNNING"):
+                return True
+        return False
+
     def run(self) -> dict[str, Any]:
         """Run pre-flight checks and execute the 3-lane parallel event loop until all chapters finish."""
         self._preflight()
         assert self.client is not None
         self._init_or_load_state()
         last_gpu_push_at = 0.0
+        watch_idle_since: float | None = None
+        watch_timed_out = False
 
         while True:
             # 1. Reap completed local QA futures (non-blocking)
@@ -1260,6 +1418,10 @@ class EpisodeOrchestrator:
                         ch_st["error"] = f"Render prep/upload failed: {exc}"
                         self._save_state()
 
+            # 4.5. In --watch mode, scan newly ready chapters and form dynamic vbXX batches
+            if self.watch:
+                self._scan_and_batch_watch_chapters()
+
             # 5. Dispatch PENDING Voice Batches (<= max_gpu, or shared <= max_cpu if --no-gpu)
             for bid in list(self.state["voice_batch_order"]):
                 batch = self.state["voice_batches"][bid]
@@ -1376,9 +1538,25 @@ class EpisodeOrchestrator:
 
             if self._all_done():
                 break
+            if self.watch:
+                if self._has_active_or_pending_ready_work():
+                    watch_idle_since = None
+                else:
+                    now_mono = time.monotonic()
+                    if watch_idle_since is None:
+                        watch_idle_since = now_mono
+                    elif (now_mono - watch_idle_since) >= self.watch_timeout_s:
+                        watch_timed_out = True
+                        print(
+                            f"[watch-timeout] Idle {now_mono - watch_idle_since:.1f}s with 0 active jobs "
+                            "and unready chapters remaining; saving state and exiting cleanly.",
+                            flush=True,
+                        )
+                        break
             time.sleep(self.poll_seconds)
 
         self._qa_executor.shutdown(wait=True)
+        self.state["watch_timed_out"] = watch_timed_out
         self.state["metrics"]["finished_at"] = _utc_now_iso()
         self.state["metrics"]["http_429_or_transient_handled"] = getattr(self.client, "transient_retries", 0)
         self.state["metrics"]["dataset_propagation_retries"] = getattr(self.client, "prop_retries", 0)
@@ -1388,6 +1566,7 @@ class EpisodeOrchestrator:
             "schema_version": 1,
             "series_dir": str(self.series_dir),
             "episode_slug": self.episode_slug,
+            "watch_timed_out": watch_timed_out,
             "chapters": {
                 ch_id: {
                     "voice_state": self.state["chapters"][ch_id]["voice_state"],
@@ -1411,8 +1590,9 @@ def format_compact_summary(summary: dict[str, Any]) -> str:
     m = summary["metrics"]
     passed = [c for c, v in chs.items() if v["qa_state"] == "PASS"]
     failed = [f"{c}({v['qa_state']})" for c, v in chs.items() if v["qa_state"] != "PASS"]
+    status_label = "PASS" if summary["all_passed"] else ("WATCH_TIMEOUT" if summary.get("watch_timed_out") else "PARTIAL_FAIL")
     lines = [
-        f"EPISODE: {summary['episode_slug']} | status={'PASS' if summary['all_passed'] else 'PARTIAL_FAIL'} ({len(passed)}/{len(chs)} passed)",
+        f"EPISODE: {summary['episode_slug']} | status={status_label} ({len(passed)}/{len(chs)} passed)",
         f"PARALLEL: peak_gpu={m['peak_concurrent_gpu']} | peak_cpu={m['peak_concurrent_cpu']} | max_sim_chapters={m['max_simultaneous_render_chapters']} | voice_render_overlap={m['voice_render_overlap']} | qa_overlap={m['qa_cloud_overlap']}",
         f"PUSHES: gpu={m['total_gpu_pushes']} | cpu={m['total_cpu_pushes']} | failed={failed or 'none'}",
         f"SUMMARY_JSON: {Path(summary['series_dir']) / 'logs' / 'kaggle_episode_summary.json'}",
@@ -1444,6 +1624,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume", action="store_true", help="Resume from <series-dir>/kaggle_episode_state.json without duplicate pushes.")
     p.add_argument("--dry-synth", action="store_true", help="Bake MANGA_DRY_SYNTH=1 into voice jobs.")
     p.add_argument("--no-gpu", action="store_true", help="Run voice jobs on CPU (0 GPU quota) instead of Dual T4 GPU.")
+    p.add_argument(
+        "--watch",
+        action="store_true",
+        help="Rolling watch mode: start with initially ready chapters and dynamically batch newly approved chapters.",
+    )
+    p.add_argument(
+        "--watch-timeout-min",
+        type=int,
+        default=30,
+        help="Idle timeout in minutes when 0 GPU/CPU/QA jobs are active and unready chapters remain (default: 30).",
+    )
     p.add_argument("--token", default=None, help="Optional Kaggle Bearer token override.")
     return p
 
@@ -1473,6 +1664,8 @@ def main(argv: list[str] | None = None) -> int:
             dry_synth=args.dry_synth,
             no_gpu=args.no_gpu,
             token=args.token,
+            watch=args.watch,
+            watch_timeout_minutes=args.watch_timeout_min,
         )
         summary = orch.run()
     except Exception as exc:

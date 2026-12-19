@@ -39,73 +39,86 @@ def _make_valid_wav_bytes(duration_s: float = 2.0, rate: int = 24000) -> bytes:
     return buf.getvalue()
 
 
+def _populate_sandbox_chapter(
+    sdir: Path,
+    slug: str,
+    n: int,
+    approve: bool = True,
+    write_panel: bool = True,
+) -> Path:
+    """Create a sandbox chapter directory with optional panel image and sync-audit approval."""
+    ch_id = f"ch_{n:04d}"
+    ch_dir = sdir / "chapters" / ch_id
+    panels_dir = ch_dir / "panels"
+    panels_dir.mkdir(parents=True, exist_ok=True)
+    if write_panel:
+        Image.new("RGB", (600, 900), (30 + n * 10, 60, 120)).save(panels_dir / "p_0001.png", format="PNG")
+    (ch_dir / "panels.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "series_slug": slug,
+                "chapter_number": n,
+                "chapter_id": ch_id,
+                "panels": [
+                    {
+                        "panel_id": "p_0001",
+                        "order": 1,
+                        "chunk_or_page": 1,
+                        "bbox": [0, 0, 1000, 1000],
+                        "image_path": "panels/p_0001.png",
+                        "source_size": [600, 900],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    sb_path = ch_dir / "storyboard.json"
+    sb_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "chapter_number": n,
+                "chapter_id": ch_id,
+                "title": f"Ch {n}",
+                "ambient_effect": "dust",
+                "beats": [
+                    {
+                        "beat_id": "b_0001",
+                        "panel_ids": ["p_0001"],
+                        "narration": "अचानक दरवाज़ा खुला और अंदर से अजीब सी रोशनी बाहर निकलने लगी।",
+                        "emotion": "mysterious",
+                        "voice": {"tone": "neutral", "pace": "normal", "intensity": 0.6},
+                        "preset": {"name": "hold", "params": {}},
+                        "transition_in": {"name": "cut", "duration": 0.0},
+                        "bgm_mood": "action_hype",
+                        "sfx": [],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    if approve:
+        assert validate_stage.main(["--stage", "storyboard", "--file", str(sb_path), "--sync-audit"]) == 0
+        assert validate_stage.main(["--stage", "storyboard", "--file", str(sb_path), "--approve-sync-audit"]) == 0
+    return ch_dir
+
+
 def _make_sandbox_series(root: Path, slug: str, chapters: list[int], approve_all: bool = True) -> Path:
     sdir = init_series(slug, "Test Series", series_root=root)
     for n in chapters:
-        ch_id = f"ch_{n:04d}"
-        ch_dir = sdir / "chapters" / ch_id
-        panels_dir = ch_dir / "panels"
-        panels_dir.mkdir(parents=True, exist_ok=True)
-        Image.new("RGB", (600, 900), (30 + n * 10, 60, 120)).save(panels_dir / "p_0001.png", format="PNG")
-        (ch_dir / "panels.json").write_text(
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "series_slug": slug,
-                    "chapter_number": n,
-                    "chapter_id": ch_id,
-                    "panels": [
-                        {
-                            "panel_id": "p_0001",
-                            "order": 1,
-                            "chunk_or_page": 1,
-                            "bbox": [0, 0, 1000, 1000],
-                            "image_path": "panels/p_0001.png",
-                            "source_size": [600, 900],
-                        }
-                    ],
-                }
-            ),
-            encoding="utf-8",
-        )
-        sb_path = ch_dir / "storyboard.json"
-        sb_path.write_text(
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "chapter_number": n,
-                    "chapter_id": ch_id,
-                    "title": f"Ch {n}",
-                    "ambient_effect": "dust",
-                    "beats": [
-                        {
-                            "beat_id": "b_0001",
-                            "panel_ids": ["p_0001"],
-                            "narration": "अचानक दरवाज़ा खुला और अंदर से अजीब सी रोशनी बाहर निकलने लगी।",
-                            "emotion": "mysterious",
-                            "voice": {"tone": "neutral", "pace": "normal", "intensity": 0.6},
-                            "preset": {"name": "hold", "params": {}},
-                            "transition_in": {"name": "cut", "duration": 0.0},
-                            "bgm_mood": "action_hype",
-                            "sfx": [],
-                        }
-                    ],
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        if approve_all:
-            assert validate_stage.main(["--stage", "storyboard", "--file", str(sb_path), "--sync-audit"]) == 0
-            assert validate_stage.main(["--stage", "storyboard", "--file", str(sb_path), "--approve-sync-audit"]) == 0
+        _populate_sandbox_chapter(sdir, slug, n, approve=approve_all, write_panel=True)
     return sdir
 
 
 class MockKaggleClient(rke.KaggleClient):
     """Deterministic time-simulated Kaggle REST backend for concurrency & fault-injection tests."""
 
-    def __init__(self, chapter_timeline_by_id: dict[str, dict], **kwargs) -> None:
+    def __init__(self, chapter_timeline_by_id: dict[str, dict], gpu_dur_s: float = 0.22, cpu_dur_s: float = 0.14, **kwargs) -> None:
         super().__init__(
             token="KGAT_mock_token",
             kaggle_user="oceanhave",
@@ -116,6 +129,8 @@ class MockKaggleClient(rke.KaggleClient):
             **kwargs,
         )
         self.chapter_timeline_by_id = chapter_timeline_by_id
+        self.gpu_dur_s = gpu_dur_s
+        self.cpu_dur_s = cpu_dur_s
         self.lock = threading.Lock()
         self.kernels: dict[str, dict] = {}  # slug -> {payload, pushed_at, complete_at, polls, status_override}
         self.push_counts: dict[str, int] = {}
@@ -193,9 +208,9 @@ class MockKaggleClient(rke.KaggleClient):
             break
 
         is_gpu = bool(payload.get("enableGpu"))
-        dur = 0.22 if is_gpu else 0.14
+        dur = self.gpu_dur_s if is_gpu else self.cpu_dur_s
         if "-join" in slug:
-            dur = 0.12
+            dur = min(0.12, self.cpu_dur_s)
         with self.lock:
             now = time.time()
             self.kernels[slug] = {
@@ -502,6 +517,295 @@ def test_split_retry_cap_and_qa_isolation(tmp: Path) -> None:
     assert (sdir_iso / "logs" / "kaggle_episode_summary.json").is_file()
 
 
+def test_watch_staggered_waves_and_num_chunks_auto(tmp: Path) -> None:
+    """(a) 1-10 staggered waves (1-3, 4-6, 7-9, 10 tail) + GPU overlap/reuse + CPU overlap; (c) --num-chunks auto=1."""
+    import shutil
+
+    parsed_default = rke.build_parser().parse_args(["--series-dir", ".", "--chapters", "ch_0001..ch_0010"])
+    assert parsed_default.watch is False
+    assert parsed_default.watch_timeout_min == 30
+
+    parsed_watch = rke.build_parser().parse_args(["--series-dir", ".", "--chapters", "ch_0001..ch_0010", "--watch"])
+    assert parsed_watch.watch is True
+    assert parsed_watch.watch_timeout_min == 30
+    assert parsed_watch.num_chunks == "auto"
+
+    sdir = _make_sandbox_series(tmp / "live", "watch10", [1, 2, 3], approve_all=True)
+    # Pre-stage chapters 4..10 in a separate dir so wave release is instant (<5ms) during orch.run()
+    staged_sdir = _make_sandbox_series(tmp / "staged", "watch10", list(range(4, 11)), approve_all=True)
+
+    def _release_chapters(nums: tuple[int, ...]) -> None:
+        for n in nums:
+            ch_id = f"ch_{n:04d}"
+            src = staged_sdir / "chapters" / ch_id
+            dst = sdir / "chapters" / ch_id
+            shutil.copytree(src, dst)
+            rep_p = dst / "sync_audit" / "sync_audit_report.json"
+            rep = json.loads(rep_p.read_text(encoding="utf-8"))
+            rep["sheets"] = [str(dst / "sync_audit" / Path(s).name) for s in rep.get("sheets", [])]
+            rep_p.write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    all_chs = [f"ch_{i:04d}" for i in range(1, 11)]
+    client = MockKaggleClient(_sample_timelines(list(range(1, 11))), gpu_dur_s=0.60, cpu_dur_s=0.35)
+
+    orch = rke.EpisodeOrchestrator(
+        series_dir=sdir,
+        chapters=all_chs,
+        episode_slug="w10",
+        voice_batch_size=3,
+        max_gpu=2,
+        max_cpu=5,
+        num_chunks="auto",
+        poll_seconds=0.02,
+        watch=True,
+        watch_timeout_minutes=0.5,
+        client=client,
+        qa_runner=lambda m, t, s, o, c: (True, {"status": "PASS", "chapter_id": c, "failures": []}),
+        render_verifier=lambda m, t: None,
+    )
+    # (c) Must compute num_chunks from full 10-ch episode (1 / MODE=all), not the 3 initially ready chapters
+    assert orch.num_chunks == 1, f"Expected num_chunks=1 on 10-ch watch run, got {orch.num_chunks}"
+
+    def _wait_until(pred, timeout_s: float = 30.0) -> None:
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            if pred():
+                return
+            time.sleep(0.01)
+        raise TimeoutError("Timed out waiting for orchestrator condition in watch test")
+
+    def _producer() -> None:
+        # Wait until vb01 is pushed on GPU#1, then release wave 2 (4-6) while vb01 is still RUNNING -> GPU#2 overlap
+        _wait_until(lambda: client.push_counts.get("w10-v-vb01", 0) == 1)
+        _release_chapters((4, 5, 6))
+
+        # Wait until vb02 is pushed on GPU#2 AND vb01 finishes (GPU#1 freed), then release wave 3 (7-9) -> GPU#1 reuse
+        _wait_until(
+            lambda: client.push_counts.get("w10-v-vb02", 0) == 1
+            and client.get_kernel_status("oceanhave", "w10-v-vb01")[0] == "COMPLETE"
+        )
+        _release_chapters((7, 8, 9))
+
+        # Wait until vb03 is pushed, then release final tail chapter 10
+        _wait_until(lambda: client.push_counts.get("w10-v-vb03", 0) == 1)
+        _release_chapters((10,))
+
+    prod_thread = threading.Thread(target=_producer, daemon=True)
+    prod_thread.start()
+    summary = orch.run()
+    prod_thread.join(timeout=30.0)
+
+    assert summary["all_passed"] is True, f"Expected all 10 chapters to pass: {summary}"
+    assert summary["watch_timed_out"] is False
+    assert orch.state["voice_batch_order"] == ["vb01", "vb02", "vb03", "vb04"]
+    assert orch.state["voice_batches"]["vb01"]["chapters"] == ["ch_0001", "ch_0002", "ch_0003"]
+    assert orch.state["voice_batches"]["vb02"]["chapters"] == ["ch_0004", "ch_0005", "ch_0006"]
+    assert orch.state["voice_batches"]["vb03"]["chapters"] == ["ch_0007", "ch_0008", "ch_0009"]
+    assert orch.state["voice_batches"]["vb04"]["chapters"] == ["ch_0010"]
+    for c in all_chs:
+        assert len(orch.state["chapters"][c]["chunks"]) == 1
+        assert orch.state["chapters"][c]["chunks"][0]["role"] == "all"
+        assert (sdir / "chapters" / c / "chapter_clean.mp4").is_file()
+
+    m = summary["metrics"]
+    assert m["peak_concurrent_gpu"] == 2, f"Expected GPU#1/GPU#2 overlap, got {m}"
+    assert m["total_gpu_pushes"] == 4, f"Expected 4 GPU pushes (including GPU#1 reuse), got {m}"
+    assert m["peak_concurrent_cpu"] >= 3, f"Expected >=3 concurrent CPU renders, got {m}"
+    assert m["max_simultaneous_render_chapters"] >= 3, f"Expected >=3 chapters rendering together, got {m}"
+    assert m["voice_render_overlap"] is True, f"Expected voice & render overlap, got {m}"
+
+
+def test_watch_ignores_unready_and_skips_done(tmp: Path) -> None:
+    """(b) Half-written JSON, vision_sync_approved=false, & empty panels/ ignored until ready; already-done skipped."""
+    sdir = _make_sandbox_series(tmp, "watch-gate", [1, 2, 3, 4, 5], approve_all=False)
+    # ch_0001: already done on disk (valid chapter_clean.mp4 + passed qa_report.json) -> skip completely
+    ch1_dir = sdir / "chapters" / "ch_0001"
+    (ch1_dir / "voice_out").mkdir(parents=True, exist_ok=True)
+    (ch1_dir / "voice_out" / "timeline.json").write_text(
+        json.dumps(_sample_timelines([1])["ch_0001"]), encoding="utf-8"
+    )
+    (ch1_dir / "chapter_clean.mp4").write_bytes(b"VALID_DONE_MP4")
+    (ch1_dir / "qa_out").mkdir(parents=True, exist_ok=True)
+    (ch1_dir / "qa_out" / "qa_report.json").write_text(
+        json.dumps({"status": "PASS", "chapter_id": "ch_0001", "failures": []}), encoding="utf-8"
+    )
+
+    # ch_0002: fully approved & ready
+    sb2 = sdir / "chapters" / "ch_0002" / "storyboard.json"
+    assert validate_stage.main(["--stage", "storyboard", "--file", str(sb2), "--sync-audit"]) == 0
+    assert validate_stage.main(["--stage", "storyboard", "--file", str(sb2), "--approve-sync-audit"]) == 0
+
+    # ch_0003: half-written storyboard.json (invalid JSON)
+    sb3 = sdir / "chapters" / "ch_0003" / "storyboard.json"
+    valid_sb3_text = sb3.read_text(encoding="utf-8")
+    sb3.write_text('{"schema_version": 1, "beats": [', encoding="utf-8")
+
+    # ch_0004: sync-audit generated, vision_sync_approved == False
+    sb4 = sdir / "chapters" / "ch_0004" / "storyboard.json"
+    assert validate_stage.main(["--stage", "storyboard", "--file", str(sb4), "--sync-audit"]) == 0
+    rep4 = json.loads((sdir / "chapters" / "ch_0004" / "sync_audit" / "sync_audit_report.json").read_text(encoding="utf-8"))
+    assert rep4["vision_sync_approved"] is False
+
+    # ch_0005: approved, BUT panels/ is empty
+    sb5 = sdir / "chapters" / "ch_0005" / "storyboard.json"
+    assert validate_stage.main(["--stage", "storyboard", "--file", str(sb5), "--sync-audit"]) == 0
+    assert validate_stage.main(["--stage", "storyboard", "--file", str(sb5), "--approve-sync-audit"]) == 0
+    p5_file = sdir / "chapters" / "ch_0005" / "panels" / "p_0001.png"
+    p5_bytes = p5_file.read_bytes()
+    p5_file.unlink()
+
+    client = MockKaggleClient(_sample_timelines([1, 2, 3, 4, 5]))
+    orch = rke.EpisodeOrchestrator(
+        series_dir=sdir,
+        chapters=["ch_0001", "ch_0002", "ch_0003", "ch_0004", "ch_0005"],
+        episode_slug="wgate",
+        voice_batch_size=3,
+        max_gpu=2,
+        max_cpu=5,
+        num_chunks="auto",
+        poll_seconds=0.02,
+        watch=True,
+        watch_timeout_minutes=0.5,
+        client=client,
+        qa_runner=lambda m, t, s, o, c: (True, {"status": "PASS", "chapter_id": c, "failures": []}),
+        render_verifier=lambda m, t: None,
+    )
+
+    result_box: dict = {}
+
+    def _run_orch() -> None:
+        result_box["summary"] = orch.run()
+
+    t = threading.Thread(target=_run_orch, daemon=True)
+    t.start()
+
+    # Wait a few poll ticks: ch_0001 skipped, only ch_0002 ready -> 0 GPU pushes!
+    time.sleep(0.14)
+    assert client.total_pushes == 0, f"Unready ch3/4/5 should block batch formation, got {client.total_pushes} pushes"
+    assert orch.state["chapters"]["ch_0001"]["qa_state"] == "PASS"
+    assert orch.state["chapters"]["ch_0001"].get("skipped_already_done") is True
+
+    # Fix ch_0003 (valid storyboard + sync-audit approval) -> still 2 ready (< 3), still 0 pushes
+    sb3.write_text(valid_sb3_text, encoding="utf-8")
+    assert validate_stage.main(["--stage", "storyboard", "--file", str(sb3), "--sync-audit"]) == 0
+    assert validate_stage.main(["--stage", "storyboard", "--file", str(sb3), "--approve-sync-audit"]) == 0
+    time.sleep(0.08)
+    assert client.total_pushes == 0
+
+    # Approve ch_0004 -> now 3 ready (ch_0002, ch_0003, ch_0004) -> vb01 launches!
+    assert validate_stage.main(["--stage", "storyboard", "--file", str(sb4), "--approve-sync-audit"]) == 0
+    deadline = time.time() + 15.0
+    while client.push_counts.get("wgate-v-vb01", 0) == 0 and t.is_alive() and time.time() < deadline:
+        time.sleep(0.02)
+    assert t.is_alive() or "summary" in result_box, "Orchestrator thread exited unexpectedly"
+    assert client.push_counts.get("wgate-v-vb01", 0) == 1
+    assert orch.state["voice_batches"]["vb01"]["chapters"] == ["ch_0002", "ch_0003", "ch_0004"]
+
+    # Restore ch_0005 panel -> remaining tail (< 3) is ready -> vb02 launches!
+    p5_file.write_bytes(p5_bytes)
+    t.join(timeout=30.0)
+    assert not t.is_alive(), "Orchestrator did not finish after ch_0005 became ready"
+
+    summary = result_box["summary"]
+    assert summary["all_passed"] is True
+    assert orch.state["voice_batch_order"] == ["vb01", "vb02"]
+    assert orch.state["voice_batches"]["vb02"]["chapters"] == ["ch_0005"]
+    assert all("ch_0001" not in b["chapters"] for b in orch.state["voice_batches"].values())
+
+
+def test_watch_timeout_and_resume_dynamic_batches(tmp: Path) -> None:
+    """(d) --watch-timeout-min finishes active work before exiting cleanly; (e) --resume reloads vbXX with 0 dupes."""
+    sdir = _make_sandbox_series(tmp, "watch-timeout", [1, 2, 3, 4], approve_all=True)
+    all_chs = [f"ch_{i:04d}" for i in range(1, 7)]
+    client = MockKaggleClient(_sample_timelines(list(range(1, 7))))
+
+    def _qa_slow(mp4: Path, tl: Path, series_dir: Path, qa_out: Path, ch_id: str) -> tuple[bool, dict]:
+        time.sleep(0.20)
+        return True, {"status": "PASS", "chapter_id": ch_id, "failures": []}
+
+    # Active work for vb01 (0.22s GPU + 0.14s CPU + 0.20s QA = ~0.56s) exceeds 0.004m (~0.24s) timeout:
+    # idle clock MUST wait until 0 GPU/CPU/QA jobs are active, so ch_0001..ch_0003 MUST finish PASS before exit.
+    orch1 = rke.EpisodeOrchestrator(
+        series_dir=sdir,
+        chapters=all_chs,
+        episode_slug="wto",
+        voice_batch_size=3,
+        max_gpu=2,
+        max_cpu=5,
+        num_chunks="auto",
+        poll_seconds=0.02,
+        watch=True,
+        watch_timeout_minutes=0.004,
+        client=client,
+        qa_runner=_qa_slow,
+        render_verifier=lambda m, t: None,
+    )
+    summary1 = orch1.run()
+    assert summary1["watch_timed_out"] is True
+    assert summary1["all_passed"] is False
+    for c in ("ch_0001", "ch_0002", "ch_0003"):
+        assert summary1["chapters"][c]["qa_state"] == "PASS", f"{c} should finish before watch timeout: {summary1}"
+    assert summary1["chapters"]["ch_0004"]["voice_state"] == "PENDING"
+    assert orch1.state["voice_batch_order"] == ["vb01"]
+    assert client.push_counts["wto-v-vb01"] == 1
+    assert (sdir / "kaggle_episode_state.json").is_file()
+
+    # Now ch_0005 & ch_0006 arrive; simulate a mid-run crash right after vb02 pushes, then --resume again
+    for n in (5, 6):
+        _populate_sandbox_chapter(sdir, "watch-timeout", n, approve=True, write_panel=True)
+    client.crash_after_pushes = 1
+
+    orch2 = rke.EpisodeOrchestrator(
+        series_dir=sdir,
+        chapters=all_chs,
+        episode_slug="wto",
+        voice_batch_size=3,
+        max_gpu=2,
+        max_cpu=5,
+        num_chunks="auto",
+        poll_seconds=0.02,
+        resume=True,
+        watch=True,
+        watch_timeout_minutes=0.2,
+        client=client,
+        qa_runner=lambda m, t, s, o, c: (True, {"status": "PASS", "chapter_id": c, "failures": []}),
+        render_verifier=lambda m, t: None,
+    )
+    try:
+        orch2.run()
+        raise AssertionError("Expected simulated KeyboardInterrupt after vb02 push")
+    except KeyboardInterrupt:
+        pass
+    assert client.push_counts["wto-v-vb01"] == 1
+    assert client.push_counts["wto-v-vb02"] == 1
+
+    # (e) Resume again -> reloads dynamic vb01 & vb02 with zero duplicate pushes and finishes all 6 chapters
+    orch3 = rke.EpisodeOrchestrator(
+        series_dir=sdir,
+        chapters=all_chs,
+        episode_slug="wto",
+        voice_batch_size=3,
+        max_gpu=2,
+        max_cpu=5,
+        num_chunks="auto",
+        poll_seconds=0.02,
+        resume=True,
+        watch=True,
+        watch_timeout_minutes=0.2,
+        client=client,
+        qa_runner=lambda m, t, s, o, c: (True, {"status": "PASS", "chapter_id": c, "failures": []}),
+        render_verifier=lambda m, t: None,
+    )
+    summary3 = orch3.run()
+    assert summary3["all_passed"] is True
+    assert summary3["watch_timed_out"] is False
+    assert orch3.state["voice_batch_order"] == ["vb01", "vb02"]
+    assert orch3.state["voice_batches"]["vb01"]["chapters"] == ["ch_0001", "ch_0002", "ch_0003"]
+    assert orch3.state["voice_batches"]["vb02"]["chapters"] == ["ch_0004", "ch_0005", "ch_0006"]
+    assert client.push_counts["wto-v-vb01"] == 1, "Resume MUST NOT duplicate-push vb01"
+    assert client.push_counts["wto-v-vb02"] == 1, "Resume MUST NOT duplicate-push vb02"
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="kaggle_orch_test_") as td:
         tmp = Path(td)
@@ -509,10 +813,14 @@ def main() -> int:
         test_true_3lane_parallelism_429_prop_and_wav_retry(tmp / "t2")
         test_crash_resume_and_timeout_auto_split(tmp / "t3")
         test_split_retry_cap_and_qa_isolation(tmp / "t4")
+        test_watch_staggered_waves_and_num_chunks_auto(tmp / "t5")
+        test_watch_ignores_unready_and_skips_done(tmp / "t6")
+        test_watch_timeout_and_resume_dynamic_batches(tmp / "t7")
     print(
         "ALL KAGGLE ORCHESTRATOR TESTS PASSED: true 2-GPU + multi-chapter CPU parallelism, "
         "{}->QUEUED guard, 429 backoff, dataset propagation retry, crash+--resume, "
-        "corrupt WAV re-download, 3-ch auto-split, hard retry cap, sync-audit gate, and QA isolation."
+        "corrupt WAV re-download, 3-ch auto-split, hard retry cap, sync-audit gate, QA isolation, "
+        "and --watch rolling dynamic batching / timeout / resume."
     )
     return 0
 

@@ -49,7 +49,7 @@ Invoke scripts deterministically (`run_script` / `python .agents/skills/manga-ed
 | `apply_memory_delta.py` | Update `series_bible.json` & 3-tier memory | `--series --delta` |
 | `prepare_kaggle_voice_job.py` | Manual/debug Phase 5A TTS packager/guard/push/verify | `[package\|guard\|push\|enqueue\|status\|sync-auth\|verify]` |
 | `prepare_kaggle_render_job.py` | Sync shared assets + manual/debug WebP CPU render packager | `[sync-assets\|package\|push-dataset\|verify]` |
-| `run_kaggle_episode.py` | Default 3-lane parallel Kaggle orchestrator (GPU voice + 5x CPU render + QA) | `--series-dir --chapters [--episode-slug] [--num-chunks auto\|1..5] [--resume]` |
+| `run_kaggle_episode.py` | Default 3-lane parallel Kaggle orchestrator (GPU voice + 5x CPU render + QA) | `--series-dir --chapters [--episode-slug] [--num-chunks auto\|1..5] [--watch] [--watch-timeout-min 30] [--resume]` |
 | `assemble_episode.py` | Lossless merge + single color-matched outro + timestamps | `--series-dir --range --out [--episode] [--badge]` |
 | `qa_video.py` | Check 1080p, sync, LUFS, 6 frames & memory gate | `--video --timeline --series-dir --out-dir` |
 | `fetch_series_art.py` | 3-tier peak art lookup (AniList/web/local) | `--title --out-dir [--series-dir] [--panels-dir]` |
@@ -114,6 +114,11 @@ Run **sequentially via `@story-director` — one fresh isolated subagent per cha
    python .agents/skills/manga-editor/scripts/run_kaggle_episode.py --series-dir "series/<slug>" --chapters ch_0001..ch_0012 --kaggle-user "<kaggle_user>"
    ```
    Pass `--num-chunks 1..5` to override `auto`, or `--resume` after any interruption to recover in-flight GPU/CPU kernels with zero duplicate pushes (saves logs to `series/<slug>/logs/`).
+   - **Rolling Watch Start (Multi-Chapter Episodes `>= 4` ch):** In multi-chapter episodes (`>= 4` chapters), launch `run_kaggle_episode.py --chapters <full-range> --watch` in the background as soon as the first 3 chapters pass Sync Audit while `@story-director` continues the remaining chapters:
+     ```bash
+     python .agents/skills/manga-editor/scripts/run_kaggle_episode.py --series-dir "series/<slug>" --chapters ch_0001..ch_0010 --kaggle-user "<kaggle_user>" --watch
+     ```
+     `--watch` computes `--num-chunks auto` from the full requested `--chapters` count (e.g. `10` ch -> `1` `MODE="all"` kernel/ch), skips already-done chapters (`chapter_clean.mp4` + passed QA), dynamically queues `vbXX` batches whenever `>= voice_batch_size` (or all remaining tail chapters) are ready (`storyboard.json` + `vision_sync_approved == true` + non-empty `panels/`), persists dynamic batches for `--resume`, and uses `--watch-timeout-min` (default `30`, ticking only when `0` GPU/CPU/QA jobs are active and unready chapters remain).
 3. **Manual / Debug Fallback (`prepare_kaggle_voice_job.py` + `prepare_kaggle_render_job.py`):**
    - Single-batch manual voiceover: `prepare_kaggle_voice_job.py package --storyboards ...` (supports `--hold-seconds 300` + `enqueue` + Option A lightweight `status.json` pings), `guard` / `push`, download `outputs/ch_NNNN/{voice.wav,timeline.json,report.json}` + `outro_signoff.wav` (skip `beats/*.wav`), and `verify`.
    - Single-chapter manual render: `prepare_kaggle_render_job.py package --panel-codec webp --voice-kernel "<kaggle_user>/<voice_slug>" --num-chunks 5`, `push-dataset`, run `chunk_1_of_5.py`..`chunk_5_of_5.py` + `join_job.py` (`enableGpu=false`), save `chapter_clean.mp4`, and `verify`.
