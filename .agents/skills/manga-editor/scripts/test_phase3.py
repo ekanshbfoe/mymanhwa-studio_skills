@@ -710,6 +710,169 @@ def test_ram_guard_os_lock_crash_recovery_and_streaming_parity(tmp: Path) -> Non
     full_strip.close()
 
 
+def test_helium_gatekeeper_peek_and_recut(tmp: Path) -> None:
+    """Verify Peek-Window curate sheets (+fallback), Mode 4 ruler cards, 0-1000 round-trip, and apply-recuts validation."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+    import build_contact_sheets as bcs
+    import recut_panels as rp
+    from schemas import PanelsManifest
+
+    gk_dir = tmp / "gatekeeper"
+    pages_dir = gk_dir / "pages"
+    panels_dir = gk_dir / "panels"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    panels_dir.mkdir(parents=True, exist_ok=True)
+
+    # Synthetic 1080x1600 page with bright art spanning y=250..1250 and a chopped panel cut y=450..1100
+    pg = Image.new("RGB", (1080, 1600), (200, 200, 200))
+    d = ImageDraw.Draw(pg)
+    d.rectangle((100, 250, 980, 1250), fill=(220, 120, 90), outline=(10, 10, 10), width=4)
+    # Distinct head ellipse in the top peek region y=280..460
+    d.ellipse((420, 280, 660, 500), fill=(240, 210, 180), outline=(10, 10, 10), width=3)
+    pg.save(pages_dir / "page_0001.png")
+
+    old_box = (100, 450, 980, 1100)  # intentionally chops top 200px off!
+    pg.crop(old_box).save(panels_dir / "p_0001.png")
+
+    (gk_dir / "chunks_meta.json").write_text(json.dumps({
+        "schema_version": 1,
+        "mode": "manhwa",
+        "source_pdf": "gk.pdf",
+        "dropped_pages": [],
+        "kept_pages": [1],
+        "keep_full_chunks": False,
+        "blank_threshold": 0.985,
+        "skipped_blank_count": 0,
+        "skipped_blank_chunks": [],
+        "strip_width": 1080,
+        "strip_height": 1600,
+        "chunk_height": 1600,
+        "overlap": 400,
+        "preview_max_width": 720,
+        "page_spans": [{"page_number": 1, "image_path": "pages/page_0001.png", "y_start": 0, "y_end": 1600, "width": 1080, "height": 1600}],
+        "chunks": [{"chunk_id": "chunk_0001", "index": 1, "image_path": None, "preview_path": "pages/page_0001.png", "y_offset": 0, "width": 1080, "height": 1600, "preview_width": 1080, "preview_height": 1600, "source_pages": [1]}],
+    }), encoding="utf-8")
+
+    panels_manifest = {
+        "schema_version": 1,
+        "series_slug": "gk-test",
+        "chapter_number": 1,
+        "chapter_id": "ch_0001",
+        "title": "GK",
+        "layout": "strip",
+        "source_pdf": "gk.pdf",
+        "dropped_pages": [],
+        "panels": [{
+            "panel_id": "p_0001",
+            "order": 1,
+            "chunk_or_page": 1,
+            "bbox": [round(450 / 1600 * 1000), round(100 / 1080 * 1000), round(1100 / 1600 * 1000), round(980 / 1080 * 1000)],
+            "image_path": "panels/p_0001.png",
+            "source_size": [880, 650],
+            "ocr_text": "",
+            "gutter_text_before": [],
+            "gutter_text_after": [],
+        }],
+    }
+    (gk_dir / "panels.json").write_text(json.dumps(panels_manifest, indent=2), encoding="utf-8")
+
+    # 1. Peek-Window rendering: full brightness inside, ~45% dimmed outside, green border present
+    meta = bcs.build_contact_sheets(gk_dir, preset="curate")
+    assert meta["peek_panels"] == 1 and meta["peek_fallbacks"] == 0, f"Expected peek window used, got {meta}"
+    reader, cm = bcs._build_source_reader(gk_dir)
+    assert reader is not None and cm is not None
+    try:
+        with Image.open(panels_dir / "p_0001.png") as pim:
+            exact_box, rw, rh, fbc = bcs.resolve_panel_source_box(panels_manifest["panels"][0], pim, reader, cm)
+            assert abs(exact_box[0] - 100) <= 2 and abs(exact_box[1] - 450) <= 2, f"Bad exact box: {exact_box}"
+            peek_im, (ix1, iy1, ix2, iy2) = bcs.render_peek_window(reader, exact_box, rw, rh, fbc, peek_pad_px=200)
+            parr = np.asarray(peek_im, dtype=np.float32)
+            # Inside (center of panel fill 220,120,90) must remain full brightness
+            assert abs(parr[iy1 + 200, ix1 + 200, 0] - 220.0) <= 2.0
+            # Outside peek (top art region above cut y=350) must be ~45% brightness (~99)
+            out_y = max(0, iy1 - 60)
+            ratio = parr[out_y, ix1 + 100, 0] / 220.0
+            assert 0.40 <= ratio <= 0.50, f"Expected ~0.45 dimmed peek outside cut, got {ratio:.3f}"
+    finally:
+        reader.close()
+
+    # Check green border actually rendered onto sheet_0001.jpg
+    with Image.open(gk_dir / meta["sheets"][0]["image_path"]) as sh_im:
+        sh_arr = np.asarray(sh_im)
+        green_mask = (sh_arr[:, :, 1] > 180) & (sh_arr[:, :, 0] < 90) & (sh_arr[:, :, 2] < 140)
+        assert int(green_mask.sum()) >= 200, f"Expected bright green peek border on sheet, found {int(green_mask.sum())} px"
+
+    # 2. Fallback when source chunk/pages unavailable
+    fb_dir = tmp / "gatekeeper_fallback"
+    (fb_dir / "panels").mkdir(parents=True, exist_ok=True)
+    pg.crop(old_box).save(fb_dir / "panels" / "p_0001.png")
+    (fb_dir / "panels.json").write_text(json.dumps(panels_manifest, indent=2), encoding="utf-8")
+    fb_meta = bcs.build_contact_sheets(fb_dir, preset="curate")
+    assert fb_meta["peek_panels"] == 0 and fb_meta["peek_fallbacks"] == 1, f"Expected clean fallback, got {fb_meta}"
+    assert (fb_dir / fb_meta["sheets"][0]["image_path"]).is_file()
+
+    # 3. Re-Cut Card generation + 0-1000 coordinate round-trip mapping
+    cur_path = gk_dir / "curation.json"
+    cur_path.write_text(json.dumps({
+        "drops": [],
+        "recuts": [{"panel_id": "p_0001", "reason": "Top border slices through head"}],
+    }), encoding="utf-8")
+    rc_meta = rp.build_recut_cards(gk_dir, cur_path, pad_px=350)
+    assert "p_0001" in rc_meta["cards"]
+    cmeta = rc_meta["cards"]["p_0001"]
+    assert (gk_dir / cmeta["card_path"]).is_file()
+    # Context around (100,450,980,1100) + 350 clamped to (0,100,1080,1450)
+    assert cmeta["context_xyxy"] == [0, 100, 1080, 1450], f"Unexpected context_xyxy: {cmeta['context_xyxy']}"
+    # Round-trip the old box through card_bbox_to_source_xyxy (within 2px rounding)
+    rt = rp.card_bbox_to_source_xyxy(cmeta["old_card_bbox"], cmeta)
+    for got, exp in zip(rt, cmeta["old_xyxy"]):
+        assert abs(got - exp) <= 2, f"Round-trip drift: {rt} vs {cmeta['old_xyxy']}"
+
+    # 4. Schema validation (reject invalid/inverted/out-of-range boxes)
+    for bad in (
+        {"wrong": []},
+        {"fixes": [{"panel_id": "p_0001", "bbox": [500, 100, 200, 900]}]},
+        {"fixes": [{"panel_id": "p_0001", "bbox": [0, 0, 1200, 900]}]},
+        {"fixes": [{"panel_id": "", "bbox": [10, 10, 500, 500]}]},
+    ):
+        try:
+            rp.validate_recuts_fixed(bad)
+            raise AssertionError(f"Expected validation failure for {bad}")
+        except ValueError:
+            pass
+
+    # 5. apply-recuts re-crops full panel [y=250..1250, x=100..980] from context [0,100,1080,1450]
+    cx1, cy1, cx2, cy2 = cmeta["context_xyxy"]
+    target_card_bbox = [
+        round((250 - cy1) / (cy2 - cy1) * 1000),
+        round((100 - cx1) / (cx2 - cx1) * 1000),
+        round((1250 - cy1) / (cy2 - cy1) * 1000),
+        round((980 - cx1) / (cx2 - cx1) * 1000),
+    ]
+    fixes_path = gk_dir / "recuts_fixed.json"
+    fixes_path.write_text(json.dumps({"fixes": [{"panel_id": "p_0001", "bbox": target_card_bbox}]}), encoding="utf-8")
+    rep = rp.apply_recuts(gk_dir, fixes_path)
+    assert rep["applied_count"] == 1
+    updated = json.loads((gk_dir / "panels.json").read_text(encoding="utf-8"))
+    PanelsManifest.model_validate(updated)
+    new_w, new_h = updated["panels"][0]["source_size"]
+    assert abs(new_w - 880) <= 3 and abs(new_h - 1000) <= 3, f"Expected ~880x1000 recut, got {new_w}x{new_h}"
+    with Image.open(gk_dir / "panels" / "p_0001.png") as fixed_im:
+        assert fixed_im.size == (new_w, new_h)
+
+    # 6. Confirm merge_panel_parts.py --mode curate preserves recuts (drops still win over recuts)
+    import merge_panel_parts as mpp
+    parts_dir = gk_dir / "tmp_parts"
+    parts_dir.mkdir(exist_ok=True)
+    (parts_dir / "curate_part_1.json").write_text(json.dumps({
+        "drops": [{"panel_id": "p_0002", "reason": "blank"}],
+        "recuts": [{"panel_id": "p_0001", "reason": "chopped head"}, {"panel_id": "p_0002", "reason": "dup"}],
+    }), encoding="utf-8")
+    mres = mpp.merge_parts("curate", parts_dir, gk_dir / "merged_cur.json", cleanup=False)
+    assert [r["panel_id"] for r in mres["merged"]["recuts"]] == ["p_0001"]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="test_phase3.py",
@@ -727,6 +890,7 @@ def main() -> int:
         test_global_horizontal_white_margin_autotrim(tmp)
         test_visual_hygiene_6_fixes_ingest_and_crop(tmp)
         test_ram_guard_os_lock_crash_recovery_and_streaming_parity(tmp)
+        test_helium_gatekeeper_peek_and_recut(tmp)
 
     print(
         "ALL PHASE 3 TESTS PASSED: --help, global horizontal white-margin auto-trim, "

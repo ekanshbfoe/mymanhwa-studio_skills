@@ -43,7 +43,8 @@ Invoke scripts deterministically (`run_script` / `python .agents/skills/manga-ed
 | `stitch_and_chunk.py` | Drop promo/blank chunks, write 720px previews + `chunks_meta.json` | `--work-dir --mode --dropped-pages` |
 | `merge_panel_parts.py` | Merge direct-to-disk `@panel-cutter` part JSONs (`promo\|detect\|curate`) | `--mode --parts-dir --out [--cleanup]` |
 | `crop_and_prep_16x9.py` | Crop directly from source pages, seam-union & validate | `--work-dir --detections --chapter-number --series-slug` |
-| `build_contact_sheets.py` | Build 4x4 curate / 3x2 story sheets | `--work-dir --preset [curate\|story]` |
+| `build_contact_sheets.py` | Build 4x4 Peek-Window curate / 3x2 story sheets | `--work-dir --preset [curate\|story]` |
+| `recut_panels.py` | Helium Gatekeeper Mode 4 ruler cards & exact re-cuts | `[build-cards\|apply-recuts] --work-dir ...` |
 | `apply_curation.py` | Transfer gutter text & renumber panels | `--work-dir --curation` |
 | `validate_stage.py` | Validate stage JSONs & 2-step Pre-Voiceover Sync Audit | `--stage --file [--panels] [--sync-audit\|--approve-sync-audit]` |
 | `apply_memory_delta.py` | Update `series_bible.json` & 3-tier memory | `--series --delta` |
@@ -77,7 +78,11 @@ New series: `python .agents/skills/manga-editor/scripts/init_series.py --slug <s
    `python .agents/skills/manga-editor/scripts/merge_panel_parts.py --mode detect --parts-dir "<work_dir>/tmp_parts" --out "<work_dir>/detections.json" --cleanup`
 3. Crop raw panels (`panels/p_NNNN.png`) directly in memory from kept source pages (shaving 3–4px left/right PDF edges, auto-trimming white/black empty top/bottom gutters, splitting thick double-panel horizontal gutters, and auto-dropping `>85%` blank empty filler slivers):
    `python .agents/skills/manga-editor/scripts/crop_and_prep_16x9.py --work-dir "<work_dir>" --detections "<work_dir>/detections.json" --chapter-number <N> --series-slug "<slug>"`
-4. Build 4x4 curation sheets (`--preset curate`), fan out `@panel-cutter` (`2–3` sheets per call) writing `<work_dir>/tmp_parts/curate_part_<k>.json`, merge with `merge_panel_parts.py --mode curate --parts-dir "<work_dir>/tmp_parts" --out "<work_dir>/curation.json" --cleanup`, and run `apply_curation.py --work-dir "<work_dir>" --curation "<work_dir>/curation.json"`.
+4. **Helium Gatekeeper (Mode 3 Peek-Window Curate + Mode 4 Zoomed Re-Cut):**
+   - Build 4x4 Peek-Window curation sheets (`--preset curate` shows each cut at full brightness inside a green border with a `+200px` dimmed ~45% peek outside all 4 edges; `story` preset stays unchanged), fan out `@panel-cutter` Mode 3 (`2–3` sheets per call) writing `<work_dir>/tmp_parts/curate_part_<k>.json`, and merge with `merge_panel_parts.py --mode curate --parts-dir "<work_dir>/tmp_parts" --out "<work_dir>/curation.json" --cleanup` (outputs both `"drops"` and `"recuts"`).
+   - If `curation.json["recuts"]` is non-empty, run `recut_panels.py build-cards --work-dir "<work_dir>" --curation "<work_dir>/curation.json"` (`+350px` zoomed cards with orange old box & `0–1000` dual rulers), fan out `@panel-cutter` **Mode 4** (`4–6` cards per call) writing `<work_dir>/recuts_fixed.json` (`{"fixes": [{"panel_id": "...", "bbox": [y_min, x_min, y_max, x_max]}]}`), and apply **before** dropping/renumbering:
+     `python .agents/skills/manga-editor/scripts/recut_panels.py apply-recuts --work-dir "<work_dir>" --fixes "<work_dir>/recuts_fixed.json"`
+   - Finally run `apply_curation.py --work-dir "<work_dir>" --curation "<work_dir>/curation.json"` to drop flagged panels, transfer gutter texts, and renumber `p_0001..p_NNNN`.
 
 ### Step 3: Story, Storyboard & 3-Tier Memory (`@story-director`, Sequential Per-Chapter)
 

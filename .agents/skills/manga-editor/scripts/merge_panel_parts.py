@@ -178,6 +178,7 @@ def _merge_detect(parts: list[tuple[Path, Any]]) -> tuple[dict[str, Any], str]:
 
 def _merge_curate(parts: list[tuple[Path, Any]]) -> tuple[dict[str, Any], str]:
     drops_by_id: dict[str, dict[str, Any]] = {}
+    recuts_by_id: dict[str, dict[str, Any]] = {}
     keeps_set: set[str] = set()
     splits_by_id: dict[str, dict[str, Any]] = {}
 
@@ -212,6 +213,22 @@ def _merge_curate(parts: list[tuple[Path, Any]]) -> tuple[dict[str, Any], str]:
             else:
                 raise ValueError(f"Invalid drop entry {item!r} in {p}")
 
+        for rc in data.get("recuts", []) or []:
+            if isinstance(rc, str):
+                rpid = rc.strip()
+                if rpid:
+                    recuts_by_id.setdefault(rpid, {"panel_id": rpid, "reason": "flagged for recut"})
+            elif isinstance(rc, dict) and rc.get("panel_id"):
+                rpid = str(rc["panel_id"]).strip()
+                rreason = str(rc.get("reason", "flagged for recut")).strip() or "flagged for recut"
+                prev_r = recuts_by_id.get(rpid)
+                if prev_r is None:
+                    recuts_by_id[rpid] = {"panel_id": rpid, "reason": rreason}
+                elif prev_r["reason"] == "flagged for recut" and rreason != "flagged for recut":
+                    prev_r["reason"] = rreason
+            else:
+                raise ValueError(f"Invalid recut entry {rc!r} in {p}")
+
         for kid in data.get("keeps", []) or []:
             if str(kid).strip():
                 keeps_set.add(str(kid).strip())
@@ -223,17 +240,26 @@ def _merge_curate(parts: list[tuple[Path, Any]]) -> tuple[dict[str, Any], str]:
             else:
                 raise ValueError(f"Invalid split entry {sp!r} in {p}")
 
-    # Drop decisions win if a panel appeared in both keeps and drops
+    # Drop decisions win if a panel appeared in both keeps/recuts and drops
     keeps_sorted = sorted((k for k in keeps_set if k not in drops_by_id), key=_natural_key)
     drops_sorted = [drops_by_id[pid] for pid in sorted(drops_by_id.keys(), key=_natural_key)]
+    recuts_sorted = [
+        recuts_by_id[pid]
+        for pid in sorted((k for k in recuts_by_id if k not in drops_by_id), key=_natural_key)
+    ]
     splits_sorted = [splits_by_id[pid] for pid in sorted(splits_by_id.keys(), key=_natural_key)]
 
     merged: dict[str, Any] = {"drops": drops_sorted}
+    if recuts_sorted:
+        merged["recuts"] = recuts_sorted
     if keeps_sorted:
         merged["keeps"] = keeps_sorted
     if splits_sorted:
         merged["splits"] = splits_sorted
-    detail = f"drops={len(drops_sorted)}, keeps={len(keeps_sorted)}, splits={len(splits_sorted)}"
+    detail = (
+        f"drops={len(drops_sorted)}, recuts={len(recuts_sorted)}, "
+        f"keeps={len(keeps_sorted)}, splits={len(splits_sorted)}"
+    )
     return merged, detail
 
 
