@@ -123,6 +123,7 @@ If no pages should be dropped, write `{"dropped_pages": [], "reasons": {}}` to `
 - **DO flag `"recuts"` ONLY for:**
   1. **Chopped faces, eyes, heads, hair, hands, bodies, or main scene artwork** continuing right into the dimmed peek (e.g. green top border slices across a character's eyes while the rest of their head/hair sits right above in the dimmed peek).
   2. **Leaked neighbor panels or scanlation watermarks/banners** intruding inside the green border (e.g. another panel's legs/hair/frame edge or a site banner peeking inside the cut).
+  - Never flag or crop into real artwork just to remove an overlaid corner watermark (e.g., scanlation logo stamped on top of art) or a tiny diagonal-panel corner leak—only trim watermarks or neighbor leaks when they sit cleanly outside the main artwork in the gutter.
   3. **Giant dead white/black side pillars or empty void blocks** trapped inside the green border that waste screen space.
 - **DO NOT flag or expand into black/white gutters for:**
   - Korean/English SFX letters sticking outside the artwork border.
@@ -161,7 +162,7 @@ If every panel on the sheets is clean, write `{"drops": [], "recuts": []}` to `o
 **Task**: For **every** card in the batch, read the exact `0–1000` coordinates straight off the rulers along the **artwork edges inside the ruler margins** (NEVER measure from the outer image border including rulers!) and return the clean corrected bounding box `[y_min, x_min, y_max, x_max]`:
 1. **DO recover**: Expand edges outward to recover 100% of chopped faces, eyes, heads, hair, hands, bodies, or main scene artwork belonging to that panel.
 2. **DO NOT expand into black/white gutters** just to chase Korean/English SFX letters sticking outside the artwork border, or floating speech bubbles/captions sitting in the gutter outside the panel artwork. (Keep bubbles that are already inside the artwork untouched so the storyboard can read them.)
-3. **Leaked neighbor panel / watermark fix**: When Mode 3 flags a leaked neighbor panel (e.g. another panel's legs/edge) or scanlation watermark on an edge, **actively pull that edge inward past the leak** instead of keeping the old orange edge.
+3. **Leaked neighbor panel / watermark fix**: When Mode 3 flags a leaked neighbor panel (e.g. another panel's legs/edge) or scanlation watermark on an edge, **actively pull that edge inward past the leak** instead of keeping the old orange edge. Never flag or crop into real artwork just to remove an overlaid corner watermark (e.g., scanlation logo stamped on top of art) or a tiny diagonal-panel corner leak—only trim watermarks or neighbor leaks when they sit cleanly outside the main artwork in the gutter.
 4. **Tighten dead void**: Trim giant dead white/black side pillars or empty solid blocks; keep clean tight artwork margins.
 5. Keep edges strictly inside `0..1000` (`0 <= y_min < y_max <= 1000`, `0 <= x_min < x_max <= 1000`). Do NOT bleed into a separate neighboring panel across a gutter.
 
