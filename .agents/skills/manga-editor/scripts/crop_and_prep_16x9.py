@@ -213,357 +213,8 @@ def _shave_horizontal_edges(
     return cropped, shave + extra_l, shave + extra_r
 
 
-# Fix #1: Universal pixel-edge snap & dead-void trim defaults
-EDGE_SNAP_MAX_RATIO = 0.15
-EDGE_SNAP_MAX_PX = 200
-EDGE_SNAP_NEIGHBOR_GAP = 4
-EDGE_SNAP_GUTTER_CONFIRM_PX = 4
-EDGE_SNAP_DENSE_STD = 18.0
-EDGE_SNAP_DENSE_EDGE_FRAC = 0.03
-EDGE_SNAP_FADE_STD = 12.0
-EDGE_SNAP_FADE_EDGE_FRAC = 0.015
-EDGE_SNAP_FADE_CONFIRM_PX = 12
-
-
-def _line_edge_frac(line_rgb: np.ndarray) -> float:
-    """Fraction of adjacent pixels along a 1D RGB line (N, 3) with sharp color jump > 20."""
-    if line_rgb.shape[0] < 2:
-        return 0.0
-    diff = np.abs(line_rgb[1:].astype(np.int16) - line_rgb[:-1].astype(np.int16)).max(axis=1)
-    return float((diff > 20).mean())
-
-
-def _is_uniform_gutter_line(line_rgb: np.ndarray) -> bool:
-    """Return True if a 1D RGB row/column (N, 3) is uniform white, black, or near-constant solid gutter."""
-    if line_rgb.size == 0:
-        return True
-    spatial_std = float(line_rgb.std(axis=0).max())
-    mean = float(line_rgb.mean())
-    if (np.min(line_rgb, axis=1) >= 240).mean() >= 0.975 or (spatial_std < 6.0 and mean >= 240.0):
-        return True
-    if (np.max(line_rgb, axis=1) <= 20).mean() >= 0.975 or (spatial_std < 6.0 and mean <= 20.0):
-        return True
-    if spatial_std < 2.5:
-        spread = float((np.percentile(line_rgb, 98, axis=0) - np.percentile(line_rgb, 2, axis=0)).max())
-        if spread <= 6.0:
-            return True
-    return False
-
-
-def _is_dense_artwork_line(line_rgb: np.ndarray) -> bool:
-    """Return True if a 1D RGB row/column (N, 3) contains dense non-uniform artwork (not soft fade/gutter)."""
-    if line_rgb.size == 0 or _is_uniform_gutter_line(line_rgb):
-        return False
-    spatial_std = float(line_rgb.std(axis=0).max())
-    edge_frac = _line_edge_frac(line_rgb)
-    return spatial_std >= EDGE_SNAP_DENSE_STD or edge_frac >= EDGE_SNAP_DENSE_EDGE_FRAC
-
-
-def _is_soft_fade_line(line_rgb: np.ndarray) -> bool:
-    """Return True if a 1D RGB line looks like a soft borderless fade/gradient (low spatial std & minimal ink edges)."""
-    if line_rgb.size == 0 or _is_uniform_gutter_line(line_rgb):
-        return False
-    spatial_std = float(line_rgb.std(axis=0).max())
-    return spatial_std < EDGE_SNAP_FADE_STD and _line_edge_frac(line_rgb) < EDGE_SNAP_FADE_EDGE_FRAC
-
-
-def _trim_solid_color_void_bars(
-    core: np.ndarray,
-    top: int,
-    bottom: int,
-    full_arr: np.ndarray | None = None,
-) -> tuple[int, int]:
-    """Conservatively trim outer achromatic/near-neutral dead void bars (never trimming colored art or gradients)."""
-    if bottom - top <= MIN_PANEL_DIM_PX:
-        return top, bottom
-
-    # Per-channel spatial std across width (never confuse a flat neutral bar like (48,52,62) with textured art)
-    row_spatial_std = core.std(axis=1).max(axis=1)
-    row_mean_rgb = core.mean(axis=1)
-    # Full-width check prevents trimming inside a framed solid-color panel (vertical border lines at left/right)
-    edge_arr = full_arr if full_arr is not None else core
-    edge_spatial_std = edge_arr.std(axis=1).max(axis=1)
-
-    def _is_flat_solid(idx: int, ref_rgb: np.ndarray) -> bool:
-        if row_spatial_std[idx] >= 2.5 or edge_spatial_std[idx] >= 10.0:
-            return False
-        # Near-neutral/achromatic only (protects blue skies, orange frames, pink rom-com panels, etc.)
-        if float(ref_rgb.max() - ref_rgb.min()) > 15.0:
-            return False
-        if float(np.abs(row_mean_rgb[idx] - ref_rgb).max()) > 4.0:
-            return False
-        spread = float((np.percentile(core[idx], 98, axis=0) - np.percentile(core[idx], 2, axis=0)).max())
-        return spread <= 6.0
-
-    def _leads_into_gradient(stop_idx: int, step: int, limit_idx: int) -> bool:
-        """Detect smooth vertical gradient immediately past a solid outer bar (avoid trimming dark sky/fades)."""
-        samples = 0
-        max_step_delta = 0.0
-        max_local_std = 0.0
-        cur = stop_idx
-        prev_rgb = row_mean_rgb[stop_idx - step] if 0 <= stop_idx - step < core.shape[0] else row_mean_rgb[stop_idx]
-        while samples < 16 and cur != limit_idx:
-            max_local_std = max(max_local_std, float(row_spatial_std[cur]))
-            delta = float(np.abs(row_mean_rgb[cur] - prev_rgb).max())
-            max_step_delta = max(max_step_delta, delta)
-            prev_rgb = row_mean_rgb[cur]
-            cur += step
-            samples += 1
-        return samples >= 8 and max_local_std < 4.5 and max_step_delta < 4.5
-
-    # Top solid bar
-    edge_rgb = row_mean_rgb[top]
-    new_top = top
-    while (bottom - new_top) > MIN_PANEL_DIM_PX and _is_flat_solid(new_top, edge_rgb):
-        new_top += 1
-    if new_top > top:
-        # Only commit trim if at least 4 flat rows AND does not fade smoothly into a gradient
-        if (new_top - top) >= 4 and not _leads_into_gradient(new_top, 1, bottom):
-            top = new_top
-
-    # Bottom solid bar
-    edge_rgb = row_mean_rgb[bottom - 1]
-    new_bot = bottom
-    while (new_bot - top) > MIN_PANEL_DIM_PX and _is_flat_solid(new_bot - 1, edge_rgb):
-        new_bot -= 1
-    if new_bot < bottom:
-        if (bottom - new_bot) >= 4 and not _leads_into_gradient(new_bot - 1, -1, top - 1):
-            bottom = new_bot
-
-    return top, bottom
-
-
-def _scan_outward_edge(
-    band_arr: np.ndarray,
-    direction: int,
-    max_expand: int,
-    gutter_confirm_px: int = EDGE_SNAP_GUTTER_CONFIRM_PX,
-    fade_confirm_px: int = EDGE_SNAP_FADE_CONFIRM_PX,
-) -> int:
-    """Scan outward along axis 0 of band_arr (ordered from box edge outward) to recover clipped artwork.
-
-    Returns non-negative pixel expansion amount. Only expands if dense artwork crosses the edge.
-    """
-    n_lines = band_arr.shape[0]
-    limit = min(n_lines, max_expand)
-    if limit <= 0:
-        return 0
-
-    gutter_run = 0
-    fade_run = 0
-    last_art_offset = 0
-    for off in range(limit):
-        line = band_arr[off]
-        if _is_uniform_gutter_line(line):
-            gutter_run += 1
-            fade_run = 0
-            if gutter_run >= gutter_confirm_px:
-                return max(0, off + 1 - gutter_run)
-        elif _is_soft_fade_line(line):
-            fade_run += 1
-            gutter_run = 0
-            if fade_run >= fade_confirm_px:
-                # Stop before soft borderless fade-out rather than over-expanding
-                return last_art_offset
-        else:
-            gutter_run = 0
-            fade_run = 0
-            last_art_offset = off + 1
-
-    # Reached cap/neighbor limit without hitting gutter: keep only dense artwork recovery
-    return last_art_offset
-
-
-def _compute_neighbor_limits(
-    box: tuple[int, int, int, int],
-    neighbors: list[tuple[int, int, int, int]],
-    strip_w: int,
-    strip_h: int,
-    neighbor_gap: int = EDGE_SNAP_NEIGHBOR_GAP,
-) -> tuple[int, int, int, int]:
-    """Return strict (limit_left, limit_top, limit_right, limit_bottom) stopping before neighboring panel boxes."""
-    gx1, gy1, gx2, gy2 = box
-    w = max(1, gx2 - gx1)
-    h = max(1, gy2 - gy1)
-    cx = 0.5 * (gx1 + gx2)
-    cy = 0.5 * (gy1 + gy2)
-
-    lim_l, lim_t, lim_r, lim_b = 0, 0, strip_w, strip_h
-    for nx1, ny1, nx2, ny2 in neighbors:
-        nw = max(1, nx2 - nx1)
-        nh = max(1, ny2 - ny1)
-        ncx = 0.5 * (nx1 + nx2)
-        ncy = 0.5 * (ny1 + ny2)
-
-        x_ov = min(gx2, nx2) - max(gx1, nx1)
-        if x_ov >= max(20, int(round(0.1 * min(w, nw)))):
-            if ncy < cy and ny2 <= gy1 + 40:
-                lim_t = max(lim_t, min(gy1, ny2 + neighbor_gap))
-            elif ncy > cy and ny1 >= gy2 - 40:
-                lim_b = min(lim_b, max(gy2, ny1 - neighbor_gap))
-
-        y_ov = min(gy2, ny2) - max(gy1, ny1)
-        if y_ov >= max(20, int(round(0.1 * min(h, nh)))):
-            if ncx < cx and nx2 <= gx1 + 40:
-                lim_l = max(lim_l, min(gx1, nx2 + neighbor_gap))
-            elif ncx > cx and nx1 >= gx2 - 40:
-                lim_r = min(lim_r, max(gx2, nx1 - neighbor_gap))
-
-    return lim_l, lim_t, lim_r, lim_b
-
-
-def snap_box_edges_on_image(
-    strip_crop: Image.Image,
-    local_box: tuple[int, int, int, int],
-    local_limits: tuple[int, int, int, int],
-    max_expand_ratio: float = EDGE_SNAP_MAX_RATIO,
-    max_expand_px: int = EDGE_SNAP_MAX_PX,
-    gutter_confirm_px: int = EDGE_SNAP_GUTTER_CONFIRM_PX,
-) -> tuple[tuple[int, int, int, int], dict[str, int]]:
-    """Universal pixel-edge snap on an image patch containing local_box and its surrounding gutter context.
-
-    Expands an edge outward ONLY if dense artwork is cut across both sides of the edge,
-    stopping at the first confirmed uniform gutter, soft borderless fade, bounded cap
-    (max(max_expand_px, dim * max_expand_ratio)), or strict neighbor limit.
-    """
-    arr = np.asarray(strip_crop.convert("RGB") if strip_crop.mode != "RGB" else strip_crop, dtype=np.uint8)
-    img_h, img_w = arr.shape[:2]
-    lx1, ly1, lx2, ly2 = local_box
-    lx1 = max(0, min(img_w - 1, lx1))
-    ly1 = max(0, min(img_h - 1, ly1))
-    lx2 = max(lx1 + 1, min(img_w, lx2))
-    ly2 = max(ly1 + 1, min(img_h, ly2))
-
-    lim_l = max(0, min(lx1, local_limits[0]))
-    lim_t = max(0, min(ly1, local_limits[1]))
-    lim_r = min(img_w, max(lx2, local_limits[2]))
-    lim_b = min(img_h, max(ly2, local_limits[3]))
-
-    box_w = lx2 - lx1
-    box_h = ly2 - ly1
-    cap_x = max(max_expand_px, int(round(box_w * max_expand_ratio)))
-    cap_y = max(max_expand_px, int(round(box_h * max_expand_ratio)))
-
-    margin_x = max(6, int(round(box_w * 0.015))) if box_w >= 120 else 0
-    margin_y = max(6, int(round(box_h * 0.015))) if box_h >= 120 else 0
-    xc0, xc1 = lx1 + margin_x, lx2 - margin_x
-    yc0, yc1 = ly1 + margin_y, ly2 - margin_y
-    if xc1 <= xc0:
-        xc0, xc1 = lx1, lx2
-    if yc1 <= yc0:
-        yc0, yc1 = ly1, ly2
-
-    deltas = {"left": 0, "top": 0, "right": 0, "bottom": 0}
-
-    # Top edge
-    avail_t = min(cap_y, ly1 - lim_t)
-    if avail_t > 0:
-        in_slice = arr[ly1 : min(ly2, ly1 + 3), xc0:xc1, :]
-        out_line = arr[ly1 - 1, xc0:xc1, :]
-        if any(_is_dense_artwork_line(in_slice[k]) for k in range(in_slice.shape[0])) and _is_dense_artwork_line(out_line):
-            band = arr[ly1 - 1 : ly1 - avail_t - 1 if (ly1 - avail_t - 1) >= 0 else None : -1, xc0:xc1, :]
-            exp_t = _scan_outward_edge(band, -1, avail_t, gutter_confirm_px=gutter_confirm_px)
-            if exp_t > 0:
-                deltas["top"] = exp_t
-
-    # Bottom edge
-    avail_b = min(cap_y, lim_b - ly2)
-    if avail_b > 0:
-        in_slice = arr[max(ly1, ly2 - 3) : ly2, xc0:xc1, :]
-        out_line = arr[ly2, xc0:xc1, :]
-        if any(_is_dense_artwork_line(in_slice[k]) for k in range(in_slice.shape[0])) and _is_dense_artwork_line(out_line):
-            band = arr[ly2 : ly2 + avail_b, xc0:xc1, :]
-            exp_b = _scan_outward_edge(band, 1, avail_b, gutter_confirm_px=gutter_confirm_px)
-            if exp_b > 0:
-                deltas["bottom"] = exp_b
-
-    # Left edge (only when strictly inside strip width)
-    avail_l = min(cap_x, lx1 - lim_l)
-    if avail_l > 0:
-        in_slice = arr[yc0:yc1, lx1 : min(lx2, lx1 + 3), :]
-        out_line = arr[yc0:yc1, lx1 - 1, :]
-        if any(_is_dense_artwork_line(in_slice[:, k, :]) for k in range(in_slice.shape[1])) and _is_dense_artwork_line(out_line):
-            # Transpose columns -> axis 0 so _scan_outward_edge operates identically
-            band = np.transpose(
-                arr[yc0:yc1, lx1 - 1 : lx1 - avail_l - 1 if (lx1 - avail_l - 1) >= 0 else None : -1, :],
-                (1, 0, 2),
-            )
-            exp_l = _scan_outward_edge(band, -1, avail_l, gutter_confirm_px=gutter_confirm_px)
-            if exp_l > 0:
-                deltas["left"] = exp_l
-
-    # Right edge (only when strictly inside strip width)
-    avail_r = min(cap_x, lim_r - lx2)
-    if avail_r > 0:
-        in_slice = arr[yc0:yc1, max(lx1, lx2 - 3) : lx2, :]
-        out_line = arr[yc0:yc1, lx2, :]
-        if any(_is_dense_artwork_line(in_slice[:, k, :]) for k in range(in_slice.shape[1])) and _is_dense_artwork_line(out_line):
-            band = np.transpose(arr[yc0:yc1, lx2 : lx2 + avail_r, :], (1, 0, 2))
-            exp_r = _scan_outward_edge(band, 1, avail_r, gutter_confirm_px=gutter_confirm_px)
-            if exp_r > 0:
-                deltas["right"] = exp_r
-
-    new_box = (
-        lx1 - deltas["left"],
-        ly1 - deltas["top"],
-        lx2 + deltas["right"],
-        ly2 + deltas["bottom"],
-    )
-    return new_box, deltas
-
-
-def _snap_candidate_to_gutters(
-    reader: "_PageStripReader",
-    cand: dict[str, Any],
-    neighbor_boxes: list[tuple[int, int, int, int]],
-    strip_w: int,
-    strip_h: int,
-    max_expand_ratio: float = EDGE_SNAP_MAX_RATIO,
-    max_expand_px: int = EDGE_SNAP_MAX_PX,
-    neighbor_gap: int = EDGE_SNAP_NEIGHBOR_GAP,
-) -> tuple[tuple[int, int, int, int], dict[str, int]]:
-    """Crop padded patch from reader, run universal pixel-edge snap respecting neighbor limits, and return global box."""
-    gx1, gy1, gx2, gy2 = cand["global_xyxy"]
-    lim_l, lim_t, lim_r, lim_b = _compute_neighbor_limits(
-        (gx1, gy1, gx2, gy2),
-        neighbor_boxes,
-        strip_w,
-        strip_h,
-        neighbor_gap=neighbor_gap,
-    )
-    cap_x = max(max_expand_px, int(round((gx2 - gx1) * max_expand_ratio)))
-    cap_y = max(max_expand_px, int(round((gy2 - gy1) * max_expand_ratio)))
-
-    pad_l = min(cap_x, gx1 - lim_l)
-    pad_t = min(cap_y, gy1 - lim_t)
-    pad_r = min(cap_x, lim_r - gx2)
-    pad_b = min(cap_y, lim_b - gy2)
-    if pad_l <= 0 and pad_t <= 0 and pad_r <= 0 and pad_b <= 0:
-        return (gx1, gy1, gx2, gy2), {"left": 0, "top": 0, "right": 0, "bottom": 0}
-
-    px1 = max(0, gx1 - pad_l)
-    py1 = max(0, gy1 - pad_t)
-    px2 = min(strip_w, gx2 + pad_r)
-    py2 = min(strip_h, gy2 + pad_b)
-    patch = reader.crop_global_box((px1, py1, px2, py2), cand["chunk"])
-    try:
-        local_box = (gx1 - px1, gy1 - py1, gx2 - px1, gy2 - py1)
-        local_lims = (lim_l - px1, lim_t - py1, lim_r - px1, lim_b - py1)
-        new_local, deltas = snap_box_edges_on_image(
-            patch,
-            local_box,
-            local_lims,
-            max_expand_ratio=max_expand_ratio,
-            max_expand_px=max_expand_px,
-        )
-    finally:
-        patch.close()
-
-    return (px1 + new_local[0], py1 + new_local[1], px1 + new_local[2], py1 + new_local[3]), deltas
-
-
 def _trim_empty_vertical_gutters(img: Image.Image) -> tuple[Image.Image, int, int]:
-    """Trim pure white, pure black, and uniform solid-color dead outer bars (never trimming gradients/artwork)."""
+    """Trim pure white and pure black empty horizontal bars above/below artwork (and stray <=8px outer border slivers)."""
     arr = np.asarray(img, dtype=np.uint8)
     h, w = arr.shape[:2]
     if h < 8 or arr.size == 0:
@@ -611,9 +262,6 @@ def _trim_empty_vertical_gutters(img: Image.Image) -> tuple[Image.Image, int, in
                 bottom = gap_start
                 continue
         break
-
-    # Also trim strictly uniform near-neutral dead solid void bars (never trimming colored art or gradients)
-    top, bottom = _trim_solid_color_void_bars(core, top, bottom, full_arr=arr)
 
     if top > 0 or bottom < h:
         return img.crop((0, top, img.width, bottom)), top, bottom
@@ -1271,39 +919,16 @@ def crop_and_prep(
             )
             ordered = _sort_reading_order(deduped, mode)
 
-            # Prep each panel: edge snap -> edge shave -> auto-trim top/bottom empty gutters -> split double-panel gutters -> drop fillers
+            # Prep each panel: edge shave -> auto-trim top/bottom empty gutters -> split double-panel gutters -> drop fillers
             cleaned_entries: list[dict[str, Any]] = []
-            edge_snapped_count = 0
             edge_shaved_count = 0
             gutter_trimmed_count = 0
             multi_panel_splits = 0
             dropped_filler_panels: list[dict[str, Any]] = []
             fallback_first: tuple[dict[str, Any], Image.Image, tuple[int, int, int, int]] | None = None
 
-            orig_boxes_all = [c["global_xyxy"] for c in ordered]
             for idx_ord, cand in enumerate(ordered, start=1):
                 gx1, gy1, gx2, gy2 = cand["global_xyxy"]
-                if mode == "manhwa":
-                    ref_w = int(chunks_meta["strip_width"])
-                    ref_h = int(chunks_meta["strip_height"])
-                else:
-                    ref_w = int(cand["chunk"]["width"])
-                    ref_h = int(cand["chunk"]["height"])
-
-                # Fix #1: snap edges cutting into dense artwork outward to uniform gutter (bounded, strict neighbor stop)
-                neighbor_boxes = [
-                    orig_boxes_all[j]
-                    for j in range(len(ordered))
-                    if j != (idx_ord - 1) and ordered[j].get("page_scope") == cand.get("page_scope")
-                ]
-                snapped_box, snap_deltas = _snap_candidate_to_gutters(
-                    reader, cand, neighbor_boxes, ref_w, ref_h
-                )
-                if any(v > 0 for v in snap_deltas.values()):
-                    gx1, gy1, gx2, gy2 = snapped_box
-                    cand = {**cand, "global_xyxy": snapped_box, "snap_deltas": snap_deltas}
-                    edge_snapped_count += 1
-
                 raw_crop = reader.crop_global_box((gx1, gy1, gx2, gy2), cand["chunk"])
                 if fallback_first is None:
                     fallback_first = (cand, raw_crop.copy(), (gx1, gy1, gx2, gy2))
@@ -1467,7 +1092,6 @@ def crop_and_prep(
     manifest["_stats"] = {
         "raw_candidates": len(candidates),
         "seam_merges": seam_merges,
-        "edge_snapped": edge_snapped_count,
         "edge_shaved": edge_shaved_count,
         "gutter_trimmed": gutter_trimmed_count,
         "multi_panel_splits": multi_panel_splits,
@@ -1537,7 +1161,7 @@ def main(argv: list[str] | None = None) -> int:
             f"gutters={st.get('gutter_texts_attached')}) into {args.work_dir / 'panels.json'}"
         ),
         (
-            f"CLEANUP: snapped={st.get('edge_snapped')}, shaved={st.get('edge_shaved')}, trimmed={st.get('gutter_trimmed')}, "
+            f"CLEANUP: shaved={st.get('edge_shaved')}, trimmed={st.get('gutter_trimmed')}, "
             f"splits={st.get('multi_panel_splits')}, filler_dropped={st.get('dropped_filler_count')}"
         ),
     ]
