@@ -710,6 +710,103 @@ def test_ram_guard_os_lock_crash_recovery_and_streaming_parity(tmp: Path) -> Non
     full_strip.close()
 
 
+def test_fix1_edge_snap_and_void_trim() -> None:
+    """Fix #1 tests: chopped-head recovery, neighbor stop, borderless white-bg safety, dark-gradient safety, dead-void trim."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+    import crop_and_prep_16x9 as cp
+
+    rng = np.random.default_rng(7)
+
+    # 1. Chopped-head recovery (dark background, true top 110px above box edge)
+    canvas = Image.new("RGB", (600, 900), (0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    # Dense textured character/art spanning y=190..660 (box wrongly starts at y=300!)
+    art = rng.integers(30, 220, size=(470, 520, 3), dtype=np.uint8)
+    canvas.paste(Image.fromarray(art), (40, 190))
+    draw.ellipse((200, 200, 400, 420), fill=(235, 195, 165), outline=(15, 15, 15), width=4)
+    new_box, deltas = cp.snap_box_edges_on_image(
+        canvas,
+        local_box=(0, 300, 600, 740),
+        local_limits=(0, 0, 600, 900),
+    )
+    assert deltas["top"] == 110, f"Expected exact 110px top recovery, got deltas={deltas}, new_box={new_box}"
+    assert deltas["bottom"] == 0, f"Bottom uniform black void must not expand, got {deltas}"
+
+    # 1b. Cap enforcement (dense artwork extends 260px above box on 600px-tall box -> capped at 200px)
+    tall_art_canvas = Image.new("RGB", (600, 1100), (0, 0, 0))
+    tall_art = rng.integers(25, 225, size=(760, 540, 3), dtype=np.uint8)
+    tall_art_canvas.paste(Image.fromarray(tall_art), (30, 100))
+    capped_box, capped_deltas = cp.snap_box_edges_on_image(
+        tall_art_canvas,
+        local_box=(0, 360, 600, 920),
+        local_limits=(0, 0, 600, 1100),
+    )
+    assert capped_deltas["top"] == cp.EDGE_SNAP_MAX_PX, (
+        f"Expected bounded cap {cp.EDGE_SNAP_MAX_PX}px, got {capped_deltas}, box={capped_box}"
+    )
+
+    # 2. Strict neighbor stop (must not bleed into neighboring panel box above)
+    nb_canvas = Image.new("RGB", (600, 900), (0, 0, 0))
+    nb_art = rng.integers(40, 230, size=(600, 560, 3), dtype=np.uint8)
+    nb_canvas.paste(Image.fromarray(nb_art), (20, 100))
+    # Neighbor ends at y=280 -> strict limit top = 280 + 4 = 284 (when box starts at y=360)
+    lim_l, lim_t, lim_r, lim_b = cp._compute_neighbor_limits(
+        (0, 360, 600, 720),
+        [(0, 80, 600, 280)],
+        600,
+        900,
+        neighbor_gap=4,
+    )
+    assert lim_t == 284, f"Expected strict neighbor limit_top=284, got {lim_t}"
+    nb_box, nb_deltas = cp.snap_box_edges_on_image(
+        nb_canvas,
+        local_box=(0, 360, 600, 720),
+        local_limits=(lim_l, lim_t, lim_r, lim_b),
+    )
+    assert nb_box[1] >= 284, f"Expanded box {nb_box} bled into neighbor ending at 280!"
+    assert nb_deltas["top"] <= 76, f"Expected expansion stopped at 76px, got {nb_deltas}"
+
+    # 3. Borderless white-bg / soft fade-out safety (must NOT expand into soft white fade)
+    fade_canvas = Image.new("RGB", (600, 800), (255, 255, 255))
+    arr_f = np.full((800, 600, 3), 255, dtype=np.uint8)
+    # Soft pastel fade from y=150..320 (255 -> 225, low std, no sharp ink lines)
+    for y in range(150, 320):
+        val = int(round(255 - (y - 150) * (30 / 170.0)))
+        arr_f[y, :, :] = (val, val, min(255, val + 3))
+    # Actual dense artwork starts inside box at y=340..620
+    arr_f[340:620, 120:480, :] = rng.integers(50, 210, size=(280, 360, 3), dtype=np.uint8)
+    fade_canvas = Image.fromarray(arr_f)
+    fade_box, fade_deltas = cp.snap_box_edges_on_image(
+        fade_canvas,
+        local_box=(0, 300, 600, 660),
+        local_limits=(0, 0, 600, 800),
+    )
+    assert fade_deltas["top"] == 0 and fade_deltas["bottom"] == 0, (
+        f"Soft borderless fade-out must NOT trigger expansion, got {fade_deltas}, box={fade_box}"
+    )
+
+    # 4. Dark-gradient safety (must NOT trim dark vertical gradient sky/atmosphere)
+    grad_arr = np.zeros((500, 400, 3), dtype=np.uint8)
+    for y in range(500):
+        # Smooth dark romance/mystery vertical gradient: (22, 24, 34) -> (78, 86, 128)
+        t = y / 499.0
+        grad_arr[y, :, 0] = int(round(22 + 56 * t))
+        grad_arr[y, :, 1] = int(round(24 + 62 * t))
+        grad_arr[y, :, 2] = int(round(34 + 94 * t))
+    grad_img = Image.fromarray(grad_arr)
+    g_trimmed, g_top, g_bot = cp._trim_empty_vertical_gutters(grad_img)
+    assert g_top == 0 and g_bot == 500, f"Dark vertical gradient must NOT be trimmed, got ({g_top}, {g_bot})"
+
+    # 5. Dead-void solid-color bar trim (flat near-zero-variance non-white/non-black RGB bars top & bottom)
+    void_arr = np.full((600, 400, 3), (48, 52, 62), dtype=np.uint8)
+    # Real crisp artwork spanning y=90..490
+    void_arr[90:490, 20:380, :] = rng.integers(70, 230, size=(400, 360, 3), dtype=np.uint8)
+    void_img = Image.fromarray(void_arr)
+    v_trimmed, v_top, v_bot = cp._trim_empty_vertical_gutters(void_img)
+    assert v_top == 90 and v_bot == 490, f"Expected solid-color dead void trimmed to (90, 490), got ({v_top}, {v_bot})"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="test_phase3.py",
@@ -727,6 +824,7 @@ def main() -> int:
         test_global_horizontal_white_margin_autotrim(tmp)
         test_visual_hygiene_6_fixes_ingest_and_crop(tmp)
         test_ram_guard_os_lock_crash_recovery_and_streaming_parity(tmp)
+        test_fix1_edge_snap_and_void_trim()
 
     print(
         "ALL PHASE 3 TESTS PASSED: --help, global horizontal white-margin auto-trim, "
