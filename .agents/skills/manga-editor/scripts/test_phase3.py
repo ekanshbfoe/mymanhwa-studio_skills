@@ -727,7 +727,7 @@ def test_helium_gatekeeper_peek_and_recut(tmp: Path) -> None:
     # Synthetic 1080x1600 page with bright art spanning y=250..1250 and a chopped panel cut y=450..1100
     pg = Image.new("RGB", (1080, 1600), (200, 200, 200))
     d = ImageDraw.Draw(pg)
-    d.rectangle((100, 250, 980, 1250), fill=(220, 120, 90), outline=(10, 10, 10), width=4)
+    d.rectangle((100, 250, 980, 1250), fill=(220, 120, 90), outline=(25, 25, 25), width=4)
     # Distinct head ellipse in the top peek region y=280..460
     d.ellipse((420, 280, 660, 500), fill=(240, 210, 180), outline=(10, 10, 10), width=3)
     pg.save(pages_dir / "page_0001.png")
@@ -871,6 +871,21 @@ def test_helium_gatekeeper_peek_and_recut(tmp: Path) -> None:
     }), encoding="utf-8")
     mres = mpp.merge_parts("curate", parts_dir, gk_dir / "merged_cur.json", cleanup=False)
     assert [r["panel_id"] for r in mres["merged"]["recuts"]] == ["p_0001"]
+
+    # 7. Auto-trim completely blank pure-white (>=245) / pure-black (<=10) outer slivers without clipping artwork/text
+    sliver_w = Image.new("RGB", (400, 300), (252, 252, 252))
+    ImageDraw.Draw(sliver_w).rectangle((18, 22, 375, 280), fill=(90, 140, 200))
+    # Single faint anti-aliased text/art dot at x=12 must stop left trim cleanly!
+    sliver_w.putpixel((12, 150), (200, 200, 200))
+    tw_im, tw_insets = rp.trim_blank_outer_slivers(sliver_w)
+    assert tw_insets == (12, 22, 24, 19), f"White sliver trim wrong: {tw_insets} size={tw_im.size}"
+    assert tw_im.size == (400 - 12 - 24, 300 - 22 - 19)
+
+    sliver_b = Image.new("RGB", (360, 280), (4, 4, 4))
+    ImageDraw.Draw(sliver_b).rectangle((30, 15, 340, 255), fill=(220, 80, 60))
+    tb_im, tb_insets = rp.trim_blank_outer_slivers(sliver_b)
+    assert tb_insets == (30, 15, 19, 24), f"Black sliver trim wrong: {tb_insets} size={tb_im.size}"
+    assert tb_im.size == (360 - 30 - 19, 280 - 15 - 24)
 
 
 def main() -> int:

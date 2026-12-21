@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 Image.MAX_IMAGE_PIXELS = None
@@ -309,6 +310,45 @@ def validate_recuts_fixed(data: Any) -> list[dict[str, Any]]:
     return validated
 
 
+def trim_blank_outer_slivers(
+    img: Image.Image,
+    white_min: int = 245,
+    black_max: int = 10,
+    min_dim: int = MIN_RECUT_DIM_PX,
+) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    """Strip completely blank uniform pure-white (>=245) or pure-black (<=10) outer border strips on all 4 edges.
+
+    Strictly checks ALL pixels on each outer row/column so artwork, text, borders, or gradients are never trimmed.
+    Returns (trimmed_img, (dl, dt, dr, db)) pixel insets removed from left/top/right/bottom.
+    """
+    arr = np.asarray(img.convert("RGB") if img.mode != "RGB" else img, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    if h <= min_dim and w <= min_dim:
+        return img, (0, 0, 0, 0)
+
+    row_blank = (arr.min(axis=(1, 2)) >= white_min) | (arr.max(axis=(1, 2)) <= black_max)
+    col_blank = (arr.min(axis=(0, 2)) >= white_min) | (arr.max(axis=(0, 2)) <= black_max)
+
+    top = 0
+    bottom = h
+    while (bottom - top) > min_dim and row_blank[top]:
+        top += 1
+    while (bottom - top) > min_dim and row_blank[bottom - 1]:
+        bottom -= 1
+
+    left = 0
+    right = w
+    while (right - left) > min_dim and col_blank[left]:
+        left += 1
+    while (right - left) > min_dim and col_blank[right - 1]:
+        right -= 1
+
+    dl, dt, dr, db = left, top, w - right, h - bottom
+    if dl == 0 and dt == 0 and dr == 0 and db == 0:
+        return img, (0, 0, 0, 0)
+    return img.crop((left, top, right, bottom)), (dl, dt, dr, db)
+
+
 def apply_recuts(
     work_dir: Path,
     fixes_path: Path,
@@ -359,6 +399,16 @@ def apply_recuts(
                     else chunk_list[0]
                 )
                 crop = reader.crop_global_box(new_xyxy, fb_chunk).convert("RGB")
+                trimmed_crop, (dl, dt, dr, db) = trim_blank_outer_slivers(crop)
+                if trimmed_crop is not crop:
+                    crop.close()
+                    crop = trimmed_crop
+                    new_xyxy = (
+                        new_xyxy[0] + dl,
+                        new_xyxy[1] + dt,
+                        new_xyxy[2] - dr,
+                        new_xyxy[3] - db,
+                    )
                 out_img_path = work_dir / p["image_path"]
                 out_img_path.parent.mkdir(parents=True, exist_ok=True)
                 crop.save(out_img_path, format="PNG")
@@ -385,6 +435,7 @@ def apply_recuts(
                         "new_xyxy": list(new_xyxy),
                         "old_size": old_size,
                         "new_size": new_size,
+                        "sliver_trim": [dl, dt, dr, db],
                     }
                 )
         finally:

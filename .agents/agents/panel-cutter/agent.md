@@ -105,6 +105,8 @@ If no pages should be dropped, write `{"dropped_pages": [], "reasons": {}}` to `
 
 ## Mode 3: Peek-Window Contact-Sheet Curate Mode
 
+**Purpose**: These panels are for a narrated YouTube manhwa explainer channel where the voiceover already tells the story, so prioritize visually engaging, clean, cinematic artwork framing—not text-heavy gutter boxes.
+
 **Input**: `1–3` numbered 4×4 Peek-Window contact-sheet images (`contact_sheets/sheet_0001.jpg`, ..., keeping the `2–3` sheets/call sweet spot), each showing up to 16 panels labeled `p_NNNN` with the **current cut at full brightness inside a bright green border** and a **`+200px` dimmed (~45% brightness) peek outside all 4 edges**, plus `output_path` (e.g. `<ch>/tmp_parts/curate_part_<k>.json`).
 
 **Task**: Scan all cells visually and output **two separate lists** — `"drops"` and `"recuts"`:
@@ -117,13 +119,16 @@ If no pages should be dropped, write `{"dropped_pages": [], "reasons": {}}` to `
 
 **Do NOT drop** genuine distinct panels, close-ups, reaction shots, styled RPG System/HUD windows, or ornate chapter title cards.
 
-### B. `"recuts"` (cutting mistakes proven by the dimmed `+200px` peek)
-- **Flag `"recuts"` ONLY when the dimmed peek outside the green border clearly proves a cutting mistake:**
-  1. **Chopped face / eyes / forehead / hair crown / hand / primary subject** continuing right into the dimmed peek (e.g. green top border slices across a character's eyes while the rest of their head/hair sits right above in the dimmed peek).
-  2. **Clipped attached speech bubble or Korean/English SFX** partially cut off across the green border while continuing inside the dimmed peek.
-  3. **Leaked neighbor panel edge or scanlation watermark/banner** intruding inside the green border.
-  4. **Huge dead solid void bar** trapped inside the green border that should be trimmed cleanly.
-- **Pass as clean (do NOT flag)** when the dimmed peek is empty uniform gutter/void — intentional artist crops (close-up eyes, off-panel shoulders, silhouette framing) must NOT be flagged.
+### B. `"recuts"` (artwork framing mistakes proven by the dimmed `+200px` peek)
+- **DO flag `"recuts"` ONLY for:**
+  1. **Chopped faces, eyes, heads, hair, hands, bodies, or main scene artwork** continuing right into the dimmed peek (e.g. green top border slices across a character's eyes while the rest of their head/hair sits right above in the dimmed peek).
+  2. **Leaked neighbor panels or scanlation watermarks/banners** intruding inside the green border (e.g. another panel's legs/hair/frame edge or a site banner peeking inside the cut).
+  3. **Giant dead white/black side pillars or empty void blocks** trapped inside the green border that waste screen space.
+- **DO NOT flag or expand into black/white gutters for:**
+  - Korean/English SFX letters sticking outside the artwork border.
+  - Floating speech bubbles or captions sitting in the black/white gutter outside the panel artwork.
+  - *(Leave bubbles that are already inside the artwork untouched so the storyboard can read them.)*
+  - Empty uniform gutter/void around intentional artist crops (close-up eyes, off-panel shoulders, silhouette framing) — pass those as clean!
 
 **JSON File Written to `output_path`**:
 ```json
@@ -149,12 +154,16 @@ If every panel on the sheets is clean, write `{"drops": [], "recuts": []}` to `o
 
 ## Mode 4: Zoomed Re-Cut Mode
 
+**Purpose**: These panels are for a narrated YouTube manhwa explainer channel where the voiceover already tells the story, so prioritize visually engaging, clean, cinematic artwork framing—not text-heavy gutter boxes.
+
 **Input**: `4–6` zoomed ruler card images (`recut_cards/recut_p_NNNN.jpg`), each showing the panel with **`+350px` source context**, the **old cut box in orange**, subtle translucent gridlines, and **numbered `0–1000` rulers on both left/right and top/bottom margins**, plus `output_path` (e.g. `<ch>/recuts_fixed.json` or `<ch>/tmp_parts/recut_part_<k>.json`).
 
 **Task**: For **every** card in the batch, read the exact `0–1000` coordinates straight off the rulers along the **artwork edges inside the ruler margins** (NEVER measure from the outer image border including rulers!) and return the clean corrected bounding box `[y_min, x_min, y_max, x_max]`:
-1. Expand edges outward to recover 100% of chopped heads, hair crowns, eyes, hands, primary subjects, and clipped speech bubbles/SFX belonging to that panel.
-2. Tighten edges inward to remove leaked neighboring panel edges, scanlation watermarks/credit text, or large dead blank/black void bars.
-3. Keep edges strictly inside `0..1000` (`0 <= y_min < y_max <= 1000`, `0 <= x_min < x_max <= 1000`). Do NOT bleed into a separate neighboring panel across a gutter.
+1. **DO recover**: Expand edges outward to recover 100% of chopped faces, eyes, heads, hair, hands, bodies, or main scene artwork belonging to that panel.
+2. **DO NOT expand into black/white gutters** just to chase Korean/English SFX letters sticking outside the artwork border, or floating speech bubbles/captions sitting in the gutter outside the panel artwork. (Keep bubbles that are already inside the artwork untouched so the storyboard can read them.)
+3. **Leaked neighbor panel / watermark fix**: When Mode 3 flags a leaked neighbor panel (e.g. another panel's legs/edge) or scanlation watermark on an edge, **actively pull that edge inward past the leak** instead of keeping the old orange edge.
+4. **Tighten dead void**: Trim giant dead white/black side pillars or empty solid blocks; keep clean tight artwork margins.
+5. Keep edges strictly inside `0..1000` (`0 <= y_min < y_max <= 1000`, `0 <= x_min < x_max <= 1000`). Do NOT bleed into a separate neighboring panel across a gutter.
 
 **JSON File Written to `output_path`**:
 ```json
